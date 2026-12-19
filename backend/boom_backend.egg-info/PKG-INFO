@@ -1,0 +1,14 @@
+Metadata-Version: 2.4
+Name: boom-backend
+Version: 0.1.0
+Summary: Chat over datasets: API, agent loop, run executor and CLI
+Requires-Python: >=3.13
+Requires-Dist: fastapi~=0.168.3
+Requires-Dist: uvicorn[standard]~=0.58.0
+Requires-Dist: httpx~=0.29.0
+Requires-Dist: psycopg[binary]~=3.3.10
+Requires-Dist: psycopg-pool~=3.3.4
+Requires-Dist: mcp~=2.3.0
+Provides-Extra: test
+Requires-Dist: pytest~=9.2.0; extra == "test"
+Requires-Dist: pytest-asyncio~=1.5.0; extra == "test"

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Boom Box AI: chat over datasets</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside class="rail">
+    <div class="rail-top">
+      <h1>Boom Box AI</h1>
+      <button id="new" type="button">New question</button>
+    </div>
+    <section>
+      <label class="rail-title" for="dataset">Dataset</label>
+      <select id="dataset"></select>
+      <button id="about-dataset" class="link" type="button">Tables and fields</button>
+    </section>
+    <section>
+      <h2 class="rail-title">Saved questions</h2>
+      <ul id="questions" class="list"></ul>
+    </section>
+    <section>
+      <h2 class="rail-title">History</h2>
+      <ul id="history" class="list"></ul>
+    </section>
+  </aside>
+  <main>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <div id="view" aria-live="polite"></div>
+    <form id="composer">
+      <label class="sr" for="question">Your question</label>
+      <textarea id="question" rows="2" maxlength="2000" placeholder="Ask about your data" required></textarea>
+      <div class="composer-row">
+        <details id="rule">
+          <summary>Check a playlist rule</summary>
+          <p class="hint">The answer is checked against the database: total length, play dates, and each artist at most once.</p>
+          <div class="rule-fields">
+            <label>Listener <input id="rule-listener" type="text" placeholder="everyone"></label>
+            <label>Played in the last <span><input id="rule-days" type="number" min="1" max="3650" value="30"> days</span></label>
+            <label>Total length <span><input id="rule-min" type="number" min="0" value="28"> to <input id="rule-max" type="number" min="1" value="30"> min</span></label>
+          </div>
+        </details>
+        <button id="ask" class="primary" type="submit">Ask</button>
+      </div>
+    </form>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

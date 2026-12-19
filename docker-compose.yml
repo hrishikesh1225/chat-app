@@ -1,0 +1,73 @@
+# One command from a fresh clone: `docker compose up --build --wait`, then open http://localhost:8000
+# Only SARVAM_API_KEY is required (in .env). Every other value has a local default.
+
+x-db-passwords: &db-passwords
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+  APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app}
+  READER_PASSWORD: ${READER_PASSWORD:-reader}
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      <<: *db-passwords
+    volumes:
+      - pgdata:/var/lib/postgresql/data        # history and datasets survive restarts
+      - ./db/init:/docker-entrypoint-initdb.d:ro  # runs only when the volume is empty
+      - ./datasets:/datasets:ro
+      - ./db/admin:/admin:ro                    # admin commands run here, as the superuser
+    healthcheck:
+      # -h 127.0.0.1: during first-start setup Postgres listens only on a local socket,
+      # so this stays "unhealthy" until the init scripts have finished.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  mcp:
+    build: ./mcp
+    environment:
+      # The MCP server only ever connects as `reader` (SELECT-only role).
+      READER_DSN_TEMPLATE: postgresql://reader:${READER_PASSWORD:-reader}@db:5432/{db}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8001), 2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"                  # this machine only: the app has no login
+    healthcheck:                                # `up --wait` returns once the client can be opened
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/questions', timeout=3)"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+    restart: unless-stopped
+    environment:
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      MODEL_ID: ${MODEL_ID:-deepseekv4.1-flash-1017}
+      SARVAM_BASE_URL: ${SARVAM_BASE_URL:-https://api.sarvam.ai}
+      MAX_MODEL_CALLS: ${MAX_MODEL_CALLS:-2}
+      MAX_STEPS: ${MAX_STEPS:-16}
+      MAX_TOOL_CALLS_PER_REPLY: ${MAX_TOOL_CALLS_PER_REPLY:-8}
+      MAX_OUTPUT_TOKENS: ${MAX_OUTPUT_TOKENS:-8192}
+      REASONING_EFFORT: ${REASONING_EFFORT:-}
+      RESEND_REASONING: ${RESEND_REASONING:-on}
+      APP_DSN: postgresql://app_user:${APP_DB_PASSWORD:-app}@db:5432/app
+      READER_DSN_TEMPLATE: postgresql://reader:${READER_PASSWORD:-reader}@db:5432/{db}
+      MCP_URL: http://mcp:8001/mcp
+      API_URL: http://localhost:8000
+    depends_on:
+      db:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+
+volumes:
+  pgdata:

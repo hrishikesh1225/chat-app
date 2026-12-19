@@ -1,0 +1,184 @@
+---
+description: "Task list for 001-chat-over-datasets"
+---
+
+# Tasks: Chat over datasets with saved, re-runnable questions
+
+**Input**: `specs/001-chat-over-datasets/` (plan.md, spec.md, research.md, data-model.md, contracts/)
+
+**Tests**: Required. The constitution (Principle V) and the brief demand credit-free tests for the rule, duplicate requests and the concurrency limit, written before the code they cover.
+
+**Format**: `[ID] [P?] [Story] Description`.
+- [P] = can run in parallel (different files, no dependency).
+- Paths follow plan.md: `backend/app/…`, `mcp/…`, `db/…`, `datasets/…`.
+
+## Phase 1: Setup
+
+- [x] T001 Create the repo layout from plan.md; add `.env.example` (`SARVAM_API_KEY`, `MODEL_ID=deepseekv4.1-flash-1017`, `MAX_MODEL_CALLS=2`, `POSTGRES_PASSWORD`, `READER_PASSWORD`, `APP_DB_PASSWORD`) and extend `.gitignore`
+- [x] T002 [P] Bring the music dataset built in the research phase (generator, SQL files, rule checker, notes) into `datasets/music/` (generate.py, music.sql, add_batch.sql, check_feasible.py, DATASET.md)
+- [x] T003 [P] Vendor Pagila v3.1.0 (`pagila-schema.sql`, `pagila-data.sql`, `LICENSE.txt`, `SOURCE.md` with commit fef9675 and checksums) into `datasets/pagila/`
+- [x] T004 [P] `backend/pyproject.toml` (fastapi, uvicorn, httpx, psycopg[binary,pool], mcp, pytest, pytest-asyncio) with console scripts for the CLI commands; `backend/Dockerfile` (python:3.13-slim + postgresql-client)
+- [x] T005 [P] `mcp/pyproject.toml` (mcp, psycopg[binary], sqlglot) and `mcp/Dockerfile`
+- [x] T006 `docker-compose.yml`:
+  - `db` (postgres:16, volume, healthcheck, `db/init` mounted, `datasets/` mounted read-only)
+  - `mcp` (depends on db healthy)
+  - `backend` (depends on db and mcp; port 8000; env from `.env`)
+
+## Phase 2: Foundational (blocks every story)
+
+- [x] T007 `db/init/00-roles-and-dbs.sh`: create databases `app` and `ds_music`, role `app_user` (owns `app`), role `reader` (LOGIN, no other privileges)
+- [x] T008 `db/init/10-music.sh`: load `music.sql` into `ds_music` in one transaction; grant `reader` CONNECT and SELECT on all tables; revoke CREATE on public
+- [x] T009 [P] `mcp/sqlguard.py`: sqlglot single-SELECT validator; `mcp/tests/test_sqlguard.py` (INSERT, `;` chaining, CTE with DML, comments → rejected; SELECT/WITH/UNION → allowed)
+- [x] T010 `mcp/server.py`: MCP server (`MCPServer`, the SDK 2.x name for what 1.x called FastMCP) with `list_datasets`, `list_tables`, `describe_table`, `run_query` per contracts/mcp-tools.md (READ ONLY transaction, 5 s timeout, 200-row cap, errors with credentials stripped)
+- [x] T011 [P] `mcp/tests/test_readonly.py` (needs db): a write via `run_query` fails even if the guard is bypassed (the role has no rights); `pg_sleep(10)` times out
+- [x] T012 `backend/app/config.py` (settings from env) and `backend/app/db.py` (async pool; applies `schema.sql` idempotently at startup)
+- [x] T013 `backend/app/schema.sql` per data-model.md (datasets, dataset_profiles, clarifications, saved_questions, runs with a UNIQUE idempotency_key, run_events); seed dataset `music` and saved question #1 (the playlist question with its rule)
+- [x] T014 [P] `backend/app/redact.py` and `backend/tests/test_redaction.py` (a planted key, a DSN and `password=` are masked; the real `SARVAM_API_KEY` value is masked)
+- [x] T015 [P] `backend/app/messages.py` failure catalogue (research R9) and `backend/tests/test_messages.py` (every type states what happened, whether an answer was produced, and the next step)
+- [x] T016 `backend/app/agent/model.py`:
+  - the `Model` protocol (`complete(messages, tools) -> reply`)
+  - `SarvamModel` (httpx; `api-subscription-key`; one attempt per call; classifies 429/5xx/timeouts as retryable and 400/401/402/403/404 as not; maps errors to catalogue types; flags raw tool-call text)
+  - `agent/retry.py`: `call_model()` with full-jitter backoff, holding an in-flight slot only during an attempt (D21, D22)
+- [x] T017 `backend/tests/fakes.py`:
+  - `FakeModel` (scripted replies, an optional `asyncio.Event` gate per call, `in_flight`/`peak` counters)
+  - `FakeTools` (canned tool results)
+- [x] T018 `backend/app/main.py`: FastAPI app, lifespan (pool, schema), `/api/status`, static mount at `/`. The recovery hook is not wired yet: it arrives with T045 (Phase 7), when there is something to recover
+
+**Checkpoint**: `docker compose up` starts all three services; `/api/status` answers; MCP `run_query` works as `reader` and rejects writes.
+
+**Checkpoint verified 2026-12-18** on a fresh clone of commit 23f1e6f, from an empty volume: one command started all three services in 22 s; `ds_music loaded: 7810 records` printed once and not again on restart; `/api/status` reported database and MCP ok (4 tools) and went `degraded` when MCP was stopped; with a key set it reported `api_key_configured: true` and the key appeared 0 times in the response and the logs; backend 80 tests and MCP 45 tests passed; `try_tools.py` listed the tools and had a DELETE refused; the `reader` locks held. Wording fixed during the audit: T010 (MCPServer), T018 (recovery hook moves to T045), contracts/http-api.md Status (health fields now, gate and run counts in Phase 3).
+
+## Phase 3: User Story 3, reliable under retries and load (P1) 🎯 graded first
+
+**Goal**: idempotent run creation and a model-call limit, proven with credit-free tests.
+
+**Independent test**: `docker compose run --rm backend pytest tests/test_idempotency.py tests/test_concurrency.py`
+
+### Tests first (must fail before implementation)
+- [x] T019 [P] [US3] `backend/tests/test_idempotency.py` (written 2026-12-18; fails as expected until T021–T025). Also checks the model is called once per key, and that the guarantee survives a restart:
+  - two concurrent `POST /api/runs` with the same key → one run, both 200/202 with the same id
+  - a retry after completion → same run, with its answer
+  - same key, different body → 422
+  - a new key for the same saved question → a new run
+  - missing key → 400
+- [x] T020 [P] [US3] `backend/tests/test_concurrency.py` (written 2026-12-18; fails as expected until T021–T025). Checks the gate's counters and FakeModel's own counters, and that the 3 queued runs log `waiting_for_model`. With `MAX_MODEL_CALLS=2` and `FakeModel` gated:
+  - submit 5 distinct runs → `GET /api/runs` lists all 5 in non-terminal states
+  - `gate.in_flight == 2` and `waiting == 3`
+  - release one call → within 1 s a third call starts
+  - release all → 5 succeeded and `peak == 2` throughout
+  - also: changing `MAX_MODEL_CALLS=3` → peak 3
+
+### Implementation
+- [x] T021 [US3] `backend/app/agent/gate.py`: `ModelGate` (semaphore plus `in_flight`/`waiting`/`peak`, async context manager, records a `waiting_for_model` event when it has to wait) (done 2026-12-18; tested alone in `tests/test_gate.py`. The `waiting_for_model` status and event are written by callbacks the executor supplies (T024), so the gate has no database code)
+- [x] T022 [US3] `backend/app/runs/service.py`: `create_run()` with the request hash, `INSERT … ON CONFLICT (idempotency_key) DO NOTHING RETURNING`, fetch-existing, 422 on hash mismatch; enqueue on create (done 2026-12-18; tested in `tests/test_run_service.py`. Starting the run is the route's job, after the transaction commits (T025))
+- [x] T023 [US3] `backend/app/runs/events.py`: `append_event()` (redact → insert with the next seq in the same transaction) (done 2026-12-18; the run's row is locked while numbering, so simultaneous writers never share a number; tested in `tests/test_events.py`)
+- [x] T024 [US3] `backend/app/runs/executor.py`: asyncio task per run; status transitions per the data-model state machine; every model call wrapped in `ModelGate` (done 2026-12-18. Runs are claimed with `UPDATE … WHERE status = 'queued'`, so none runs twice. Phase 3 thinks in one model call that must end in `submit_answer`; Phase 4 (T032) replaces that middle with the real loop)
+- [x] T025 [US3] `backend/app/api/runs.py`: `POST /api/runs`, `POST /api/questions/{id}/runs`, `GET /api/runs`, `GET /api/runs/{id}` per contracts/http-api.md; dependency injection so tests can supply FakeModel and FakeTools (done 2026-12-18. Also `unknown_dataset` (422), 404s for unknown questions and runs, and every error as `{error, message}`)
+
+**Checkpoint**: T019 and T020 pass.
+
+**Checkpoint verified 2026-12-18**: all 108 backend tests pass. The two graded files passed 25 rounds in a row, and 10 more with four CPU-burning processes running. Making the executor bypass the gate fails both limit tests (5 calls in flight). Checked live with curl: a repeat request gets 200, a missing key 400, and a run with no API key fails with the catalogue message.
+
+## Phase 4: User Story 1, grounded, rule-checked answer with live trace (P1) MVP
+
+**Goal**: ask a question, watch the trace, get an answer-first, rule-checked result.
+
+**Independent test**: `pytest tests/test_rule.py tests/test_loop.py`, then the quickstart step 2 with the real model.
+
+### Tests first
+- [x] T026 [P] [US1] `backend/tests/test_rule.py` (graded): `check_playlist` with (written 2026-12-19: 25 tests. They fail on a placeholder until T029 ports the function, and pass against the original in `check_feasible.py`; D37)
+  - a valid set
+  - 27:59 and 30:01 (out), 28:00 and 30:00 (in, inclusive)
+  - a duplicate artist
+  - a track played 31 days ago only
+  - a track never played by the listener
+  - a duration in seconds vs ms
+  - **renamed fields** via the mapping
+- [x] T027 [P] [US1] `backend/tests/test_loop.py` (FakeModel): (written 2026-12-19: 30 tests, failing on a placeholder until T032. Also covers the rule check after a valid answer, tool errors sent back to the model, the answer schema, a configurable step cap, and `ask_user_clarification` stopping the run. The loop gets the model, tools, trace and rule check as arguments, so these tests need no database)
+  - parallel tool calls each get a `tool` message
+  - model narration recorded as `model_note`
+  - an invalid `submit_answer` is sent back once
+  - the step cap → `step_limit` failure
+  - raw tool-call text → failed step
+  - `reasoning_content` kept within the run: sent back on later calls when `RESEND_REASONING` is on (the default, D40), stored but not sent when it's off
+  - a reply cut off by `max_tokens` (`finish_reason: "length"`, no text and no tool call) is never taken as an answer. Found in the Phase 2 laptop check: with `max_tokens=64` the model spent every token on its reasoning and returned `content: None`, billed, with no error
+- [x] T028 [P] [US1] `backend/tests/test_sse.py`: events stream in order; reconnecting with `Last-Event-ID` replays only the missed events; the stream ends at a terminal state
+
+### Implementation
+- [x] T029 [US1] `backend/app/rules/playlist.py` (port the research-phase pure `check_playlist`) and `backend/app/rules/verify.py` (builds a quoted-identifier verification query from `field_mapping`, runs it through MCP `run_query`, returns `{passed, violations, data}`) (done 2026-12-19. `check_playlist` copied word for word, 25 rule tests pass, four deliberate breaks each caught. `verify_playlist` takes the listener, window and limits from the rule and the clock from the database (D38, D39); 25 tests in `test_verify.py`, two of them on the real dataset; six deliberate breaks each caught. Wired into the loop in T032)
+- [x] T030 [US1] `backend/app/agent/tools.py`: MCP client (streamable HTTP) that lists the MCP tools and converts them to Chat Completions `tools`; local `submit_answer` and `ask_user_clarification` schemas per contracts/answer-schema.md (done 2026-12-19. One MCP session per run; `tools_unavailable` if it can't open (D43). 10 tests in `test_tools.py` against the real mcp container, including a write refused by the guard, the rule check through the real client, and the loop with real tools and a fake model)
+- [x] T031 [US1] `backend/app/agent/prompts.py`: a stable system prompt with:
+  - role and scope (decline off-topic)
+  - **PostgreSQL 16 dialect**
+  - use only tool results
+  - answer-first and units
+  - plain-writing style rules
+  - end with `submit_answer`
+  - the dataset schema summary, ambiguous fields and stored clarifications
+- [x] T032 [US1] `backend/app/agent/loop.py`: the hand-written loop (gate → model → record narration → run every tool call → append results → repeat ≤ 12 steps), with validation of the `submit_answer` payload, then the rule check, then the terminal status (in progress 2026-12-19: `run_loop` built, the 30 tests in `test_loop.py` pass, six deliberate breaks each caught; `MAX_STEPS` and `RESEND_REASONING` (D40) are settings. Since step 4e: a cap of 8 tool calls per reply (D42, provisional) and `tool_error_unrecovered` (D43). Still to do: plug it into the executor's `_think()`, once the MCP client (T030) and the system prompt (T031) exist, since both are its inputs)
+- [x] T033 [US1] `backend/app/api/events.py`: SSE endpoint per contract (replay from the database, poll every 250 ms, `end` event)
+- [x] T034 [US1] `backend/app/static/` (index.html, app.js, styles.css):
+  - dataset picker and question box (Run disabled while pending; one key per click; retry with the same key on network error)
+  - answer panel: headline first, then the table with units or the selections with reasons, then the rule-check badge
+  - live trace panel: one row per tool call with inputs, status, short result or error
+- [x] T035 [US1] Real-model smoke check (manual, a few rupees): the playlist question end to end; record the result in `docs/research/deepseek-on-sarvam.md`
+
+**Checkpoint**: MVP. A question in the client produces a rule-checked answer with a live trace.
+
+## Phase 5: User Story 2, save and re-run from the client and the CLI (P1)
+
+**Independent test**: quickstart step 3.
+
+- [x] T036 [P] [US2] `backend/tests/test_cli.py`:
+  - `run-question` reuses one key across a simulated connection drop (one run created)
+  - exit codes per contracts/cli.md
+  - resumes the trace after a drop
+- [x] T037 [US2] `backend/app/api/questions.py`: `POST`/`GET /api/questions` (rule validation)
+- [x] T038 [US2] `backend/app/cli.py`: `run-question`, `list-runs`, `show-run`, `list-questions` (httpx; same-key retry with backoff; SSE follow with `Last-Event-ID`)
+- [x] T039 [US2] Client: Save button, saved-questions list with Run, history list (time, origin, status, headline or failure) and the run detail view with its stored trace
+- [x] T040 [US2] `db/admin/add-batch.sh` (runs in the `db` container; applies `add_batch.sql` once; refuses re-apply)
+
+## Phase 6: User Story 4, clarification (P2)
+
+- [x] T041 [P] [US4] `backend/tests/test_clarification.py` (FakeModel):
+  - an `ask_user_clarification` call → `needs_clarification`, holds no gate slot
+  - posting an answer → stored and resumed
+  - the next run's prompt includes it
+  - a CLI-origin run ends with exit code 3 and the message
+- [x] T042 [US4] Discovery profile and ambiguity flags in `backend/app/datasets/profile.py` (fingerprint, flag rules from research R8); `GET /api/datasets`, `POST /api/datasets/{name}/refresh`
+- [x] T043 [US4] Clarification endpoint and resume logic (restore `messages`, append the tool result, re-enqueue); client prompt UI with options
+
+## Phase 7: User Story 6, trustworthy history across restarts (P2)
+
+- [x] T044 [P] [US6] `backend/tests/test_recovery.py`:
+  - `running`/`waiting_for_model` → failed `interrupted_by_restart`
+  - `queued` → re-queued
+  - `needs_clarification` → unchanged
+  - no model call made during recovery
+- [x] T045 [US6] `backend/app/runs/recovery.py`, wired into the lifespan
+- [x] T046 [US6] The client and CLI show catalogue messages as headlines and technical detail only in the trace
+
+## Phase 8: User Story 5, attach another dataset, including your own (P2)
+
+- [x] T047 [US5] `db/admin/attach-dataset.sh <name> <file.sql>`, with `pagila` as a shortcut (runs in the `db` container: validate the name, refuse an existing dataset, create `ds_<name>`, load in one transaction and drop the database on failure, grant `reader` SELECT); the backend registers it on its next dataset listing and builds the profile
+- [x] T048 [P] [US5] `backend/tests/test_own_dataset.py` (db): a small fixture dump with unfamiliar names (`performer`, `dur`, `heard_on`) attached through `attach-dataset.sh` → listed by `list_datasets`, `dur` flagged ambiguous, and the rule check passes using the model's field mapping only; invalid and existing names are refused
+- [x] T049 [US5] Real-model check on Pagila (the comparison question → labeled table with units)
+
+## Phase 9: User Story 7 and polish
+
+- [x] T050 README: prerequisites, one-command start, client URL, run a saved question (`docker compose exec backend run-question 1`), run the tests, attach-dataset, add-batch, troubleshooting
+- [x] T051 Fresh-clone check in a clean directory, following only the README; fix every guess
+- [x] T052 `docs/design-decisions.md`: one page answering the brief's questions (cut down from the design bank)
+- [x] T053 `docs/research/deepseek-on-sarvam.md`: the probe findings and scripts
+- [ ] T054 Demo script plus 2–3 minute recording: save and run in the client → add-batch → CLI run → both history entries → explain the Wild Tides difference
+- [ ] T057 `docs/architecture.md`: an architecture map and a process map (one run from click to answer) in Mermaid, for the demo and the interview
+- [ ] T058 [P] Optional: make the model client provider-neutral for OpenAI-compatible APIs (base URL, chat path and auth header from settings), and document how to add an adapter for non-compatible APIs (e.g. a different message format). See decision-log note on model swapping.
+- [ ] T055 [P] Optional: `evals/` with about 20 real-model questions, automatic checks and a dated report
+- [ ] T056 Export and clean the agent transcripts into `docs/sessions/` (credentials and unrelated personal info removed)
+
+**Build note 2026-12-19**: T028 to T048, T050 and T052 done. Differences from the text above: `attach-dataset.sh` reads the dump on standard input (D50); T048 is covered by `test_verify.py` (flat table, no listeners table, other schema) plus a manual load of a small flat dump in Docker, not by `test_own_dataset.py`; the profile is in `datasets/context.py` and recovery is in `runs/executor.py`. Real-model checks (T035, T049, T053) and a fresh-clone check (T051) were done the same day. Still open: the demo (T054) and transcripts (T056).
+
+## Dependencies and order
+- Phase 1 → Phase 2 → **US3 (Phase 3)** → **US1 (Phase 4, MVP)** → US2 → US4 → US6 → US5 → Polish.
+- Within each story, the tests come first and must fail before the implementation.
+- [P] tasks touch different files and can be done side by side.

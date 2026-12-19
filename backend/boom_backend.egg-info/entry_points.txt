@@ -1,0 +1,5 @@
+[console_scripts]
+list-questions = app.cli:list_questions_main
+list-runs = app.cli:list_runs_main
+run-question = app.cli:run_question_main
+show-run = app.cli:show_run_main

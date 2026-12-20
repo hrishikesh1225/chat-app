@@ -29,7 +29,7 @@ def key() -> dict:
 
 
 async def test_simultaneous_duplicates_create_one_run_and_one_model_call(fresh_schema):
-    model = FakeModel(default=answer_reply("There are 1,200 tracks."))
+    model = FakeModel(default=answer_reply("There are plenty of tracks."))
     async with running_app(model, schema=fresh_schema) as (client, _):
         headers = key()
         # Ten copies of the same request, sent at the same moment (a double click, plus retries).
@@ -45,7 +45,7 @@ async def test_simultaneous_duplicates_create_one_run_and_one_model_call(fresh_s
 
 
 async def test_retry_after_completion_returns_the_finished_run(fresh_schema):
-    model = FakeModel(default=answer_reply("There are 1,200 tracks."))
+    model = FakeModel(default=answer_reply("There are plenty of tracks."))
     async with running_app(model, schema=fresh_schema) as (client, _):
         headers = key()
         first = await client.post("/api/runs", json=BODY, headers=headers)
@@ -56,7 +56,7 @@ async def test_retry_after_completion_returns_the_finished_run(fresh_schema):
         assert again.status_code == 200
         assert again.json()["id"] == first.json()["id"]
         assert again.json()["status"] == "succeeded"
-        assert again.json()["answer"]["headline"] == "There are 1,200 tracks."
+        assert again.json()["answer"]["headline"] == "There are plenty of tracks."
         assert model.started == 1
 
 

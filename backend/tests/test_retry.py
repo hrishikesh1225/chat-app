@@ -60,17 +60,18 @@ async def test_non_retryable_errors_stop_immediately():
     assert e.value.type == "out_of_credits" and model.started == 1
 
 
-async def test_gives_up_after_max_attempts_with_the_last_error():
-    model = FakeModel(default=rate_limited())
+@pytest.mark.parametrize("type_, tries", [("provider_unavailable", 4), ("provider_rate_limited", 8)])
+async def test_gives_up_with_the_last_error_and_is_more_patient_with_rate_limits(type_, tries):
+    model = FakeModel(default=ModelError(type_, "refused", retryable=True))
     waits = []
 
     async def fake_sleep(s):
         waits.append(s)
 
     with pytest.raises(ModelError) as e:
-        await call_model(model, [], [], policy=RetryPolicy(max_attempts=4), sleep=fake_sleep)
-    assert e.value.type == "provider_rate_limited"
-    assert model.started == 4 and len(waits) == 3  # no wait after the last attempt
+        await call_model(model, [], [], policy=RetryPolicy(), sleep=fake_sleep)
+    assert e.value.type == type_
+    assert model.started == tries and len(waits) == tries - 1  # no wait after the last attempt
 
 
 def test_backoff_ceiling_doubles_and_is_capped():

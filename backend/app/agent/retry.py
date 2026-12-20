@@ -1,6 +1,6 @@
 """Call a model with retries, holding an in-flight slot only while a request is out.
 
-    for each attempt (at most `max_attempts`):
+    for each attempt (at most `max_attempts`, or `rate_limit_attempts` after a 429):
         take a slot            <- the limiter (agent/gate.py, step 3a) decides when
         make ONE attempt       <- model.complete(): Sarvam in production, FakeModel in tests
         give the slot back
@@ -25,6 +25,7 @@ import asyncio
 import random
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
+from itertools import count
 from typing import Any, Awaitable, Callable
 
 from app.agent.model import Model, ModelError, ModelReply
@@ -36,9 +37,13 @@ OnRetry = Callable[[int, float, ModelError], Awaitable[None]]
 @dataclass(frozen=True)
 class RetryPolicy:
     max_attempts: int = 4
+    rate_limit_attempts: int = 8  # the limit refills steadily and refusals are free, so wait longer (D61)
     base_delay: float = 1.0
     max_delay: float = 20.0
     max_retry_after: float = 60.0  # don't let a provider header park a run for longer
+
+    def attempts_for(self, error: ModelError) -> int:
+        return self.rate_limit_attempts if error.type == "provider_rate_limited" else self.max_attempts
 
     def delay(self, attempt: int, retry_after: float | None, rng: random.Random) -> float:
         """Seconds to wait after failed attempt number `attempt` (1-based)."""
@@ -70,13 +75,13 @@ async def call_model(
     `on_retry(attempt, wait_seconds, error)` lets the caller add a trace event.
     """
     rng = rng or random.Random()
-    for attempt in range(1, policy.max_attempts + 1):
+    for attempt in count(1):
         try:
             async with slot():
                 reply = await model.complete(messages, tools)
             return reply, attempt
         except ModelError as e:
-            if not e.retryable or attempt == policy.max_attempts:
+            if not e.retryable or attempt >= policy.attempts_for(e):
                 raise
             wait = policy.delay(attempt, e.retry_after, rng)
             if on_retry is not None:

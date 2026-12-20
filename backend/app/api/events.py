@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 router = APIRouter(prefix="/api")
 
-POLL_SECONDS = 0.25
+POLL_SECONDS = 0.1
 KEEPALIVE_SECONDS = 15
 SETTLED = {"succeeded", "succeeded_rule_failed", "failed", "needs_clarification"}
 
@@ -35,7 +35,8 @@ def _message(event: str, data: object, id_: int | None = None) -> str:
 @router.get("/runs/{run_id}/events", response_model=None)
 async def stream_events(run_id: uuid.UUID, request: Request, after: int = Query(0, ge=0),
                         last_event_id: str | None = Header(default=None)) -> StreamingResponse | JSONResponse:
-    pool = request.app.state.ctx.pool
+    ctx = request.app.state.ctx
+    pool = ctx.pool
     async with pool.connection() as conn:
         if not await (await conn.execute("SELECT 1 FROM runs WHERE id = %s", (run_id,))).fetchone():
             return JSONResponse({"error": "run_not_found", "message": f"No run with id {run_id}."}, status_code=404)
@@ -45,6 +46,8 @@ async def stream_events(run_id: uuid.UUID, request: Request, after: int = Query(
     async def stream() -> AsyncIterator[str]:
         seen, quiet = after, 0.0
         while True:
+            # Read before the run, so a run settled by the stop is still delivered below.
+            closing = ctx.executor.stopped
             async with pool.connection() as conn:
                 status = (await (await conn.execute("SELECT status FROM runs WHERE id = %s", (run_id,))).fetchone())["status"]
                 events = await (await conn.execute(
@@ -56,6 +59,8 @@ async def stream_events(run_id: uuid.UUID, request: Request, after: int = Query(
             if status in SETTLED:
                 yield _message("end", {"status": status})
                 return
+            if closing:
+                return  # no `end`: the client reconnects, and continues after the restart
             quiet = 0.0 if events else quiet + POLL_SECONDS
             if quiet >= KEEPALIVE_SECONDS:
                 quiet = 0.0

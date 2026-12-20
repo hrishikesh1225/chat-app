@@ -4,7 +4,7 @@ Installed in the backend image. Invoked from the host as `docker compose exec ba
 
 | Command | Behaviour | Exit code |
 |---|---|---|
-| `run-question <id> [--no-follow] [--request-id KEY]` | Generates one Idempotency-Key and prints it (`--request-id` passes an earlier one back, to recover that run), sends `POST /api/questions/{id}/runs`, and retries with the **same key** (backoff, up to 5 tries) on connection errors. Then follows the SSE trace, printing one line per event, resuming with `Last-Event-ID` after a drop. Ends by printing the answer headline, the table or selections, the rule check and the run ID | 0 succeeded · 2 rule failed · 3 needs clarification · 1 failed |
+| `run-question <id> [--no-follow] [--request-id KEY] [--effort low\|high\|max]` | Generates one Idempotency-Key and prints it (`--request-id` passes an earlier one back, to recover that run), sends `POST /api/questions/{id}/runs`, and retries with the **same key** (backoff, up to 5 tries) on connection errors. Then follows the SSE trace, printing one line per event, resuming with `Last-Event-ID` after a drop. Ends by printing the answer headline, the table or selections, the rule check and the run ID | 0 succeeded · 2 rule failed · 3 needs clarification · 1 failed |
 | `list-runs [--limit N] [--question ID]` | Table of runs: time, origin, status, headline or failure | 0 |
 | `show-run <run-id>` | Full answer, rule check, failure and trace | 0 / 1 if not found |
 | `list-questions` | Saved questions with IDs and last run status | 0 |

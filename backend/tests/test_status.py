@@ -30,7 +30,8 @@ def test_status_reports_each_part(monkeypatch):
     s = r.json()
     assert s["database"]["ok"] is True and s["database"]["saved_questions"] >= 1
     assert set(s["mcp"]) >= {"ok", "url"}
-    assert s["model"] == {"provider": "sarvam", "id": load_settings().model_id, "api_key_configured": True}
+    assert s["model"] == {"provider": "sarvam", "id": load_settings().model_id, "api_key_configured": True, "demo": False,
+                          "reasoning_effort": load_settings().reasoning_effort}
     assert s["limits"]["max_model_calls"] == int(os.environ.get("MAX_MODEL_CALLS", "2"))
     assert s["status"] in {"ok", "degraded"}
     assert FAKE_KEY not in r.text

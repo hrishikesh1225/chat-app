@@ -25,7 +25,7 @@ async def test_reapplying_the_schema_changes_nothing(app_conn):
     await apply_schema(app_conn)
     await apply_schema(app_conn)
     assert await count(app_conn, "SELECT count(*) AS n FROM datasets") == 1
-    assert await count(app_conn, "SELECT count(*) AS n FROM saved_questions") == 1
+    assert await count(app_conn, "SELECT count(*) AS n FROM saved_questions") == 2
 
 
 async def test_seed_question_carries_its_rule(app_conn):
@@ -34,11 +34,21 @@ async def test_seed_question_carries_its_rule(app_conn):
     assert row["rule"]["type"] == "playlist" and row["rule"]["max_minutes"] == 30
 
 
-async def test_next_saved_question_gets_id_2(app_conn):
+async def test_next_saved_question_gets_id_3(app_conn):
     cur = await app_conn.execute(
         "INSERT INTO saved_questions (text, dataset) VALUES ('another', 'music') RETURNING id"
     )
-    assert (await cur.fetchone())["id"] == 2
+    assert (await cur.fetchone())["id"] == 3
+
+
+async def test_the_second_question_reaches_a_database_where_id_2_is_taken(app_conn):
+    """An app that was running before question 2 was added may hold the user's own question 2."""
+    await app_conn.execute("UPDATE saved_questions SET text = 'my own' WHERE id = 2")
+    await apply_schema(app_conn)
+    await apply_schema(app_conn)
+    rows = await (await app_conn.execute("SELECT id, text FROM saved_questions ORDER BY id")).fetchall()
+    assert [r["id"] for r in rows] == [1, 2, 3]
+    assert rows[1]["text"] == "my own" and "most-played artists" in rows[2]["text"]
 
 
 async def test_same_idempotency_key_gives_one_run(app_conn):

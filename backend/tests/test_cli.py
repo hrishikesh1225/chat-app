@@ -39,7 +39,7 @@ class Backend:
 
 
 def run(backend, **args):
-    ns = argparse.Namespace(**{"id": 1, "no_follow": False, "request_id": None, **args})
+    ns = argparse.Namespace(**{"id": 1, "no_follow": False, "request_id": None, "effort": None, **args})
     with httpx.Client(transport=httpx.MockTransport(backend), base_url="http://test") as client:
         return cli.run_question(client, ns, sleep=lambda s: None)
 

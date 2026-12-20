@@ -149,3 +149,16 @@ async def test_a_200_that_is_not_a_completion_is_not_retried():
     with pytest.raises(ModelError) as e:
         await model_with(lambda r: httpx.Response(200, text="<html>gateway</html>")).complete(MESSAGES, TOOLS)
     assert e.value.type == "provider_connection_lost" and not e.value.retryable
+
+
+async def test_with_effort_changes_one_run_not_the_shared_model():
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content).get("reasoning_effort"))
+        return httpx.Response(200, json=OK_BODY)
+
+    base = model_with(handler)
+    await base.with_effort("max").complete([], [])
+    await base.complete([], [])
+    assert sent == ["max", None]

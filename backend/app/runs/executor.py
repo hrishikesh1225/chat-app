@@ -19,6 +19,9 @@ What a run goes through (the state machine in data-model.md):
                 Once the slot is held, and just before the request leaves, `model_calls` goes
                 up and `model_call_started` is logged, in one transaction. That is the billing
                 boundary: model_calls = 0 means nothing can have been paid for.
+  stop          stop() ends every run as soon as the service is told to stop (serve.py), so no
+                model call starts after that. Runs that had called the model are failed there and
+                then; the rest are left for recover().
   restart       recover() runs at start-up. No model call yet -> queued again. Otherwise ->
                 failed (interrupted_by_restart); it is never re-run without the user asking.
 
@@ -49,12 +52,14 @@ from app.messages import failure
 from app.redact import Redactor
 from app.rules.trusted import trusted_mapping
 from app.rules.verify import verify_playlist
+from app.runs.chat import as_messages, earlier_turns
 from app.runs.events import append_event
 
 log = logging.getLogger(__name__)
 
 TERMINAL = ("succeeded", "succeeded_rule_failed", "failed")
 RULE_REPAIRS = 2  # times an answer that breaks the rule goes back to the model
+STOP_SECONDS = 2.0  # for cancelled runs to unwind; after that they are settled anyway
 
 ToolsFactory = Callable[[], AbstractAsyncContextManager[Any]]
 
@@ -69,6 +74,8 @@ class Executor:
         self.settings = settings
         self.open_tools = open_tools
         self._tasks: set[asyncio.Task] = set()
+        self.stopping = False  # no run starts, calls the model or changes its status any more
+        self.stopped = False   # every run is settled; live streams can close
 
     @property
     def active(self) -> int:
@@ -76,32 +83,51 @@ class Executor:
 
     def start(self, run_id: Any) -> None:
         """Start the run in the background. Call only after the run's row is committed."""
+        if self.stopping:
+            return  # still `queued` in the database, so the next start picks it up
         task = asyncio.create_task(self._run(run_id), name=f"run-{run_id}")
         self._tasks.add(task)  # keep a reference, or asyncio may garbage-collect it mid-run
         task.add_done_callback(self._tasks.discard)
 
-    async def shutdown(self) -> None:
-        """On server stop: cancel unfinished runs. recover() deals with them on the next start."""
-        for task in list(self._tasks):
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+    async def stop(self) -> None:
+        """End every run now. Safe to call twice: serve.py calls it on the stop signal, and the
+        app's own shutdown calls it again. If this process is killed instead, recover() does it."""
+        if self.stopping:
+            return
+        self.stopping = True
+        try:
+            tasks = list(self._tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.wait(tasks, timeout=STOP_SECONDS)
+            for run in await self._unfinished():
+                if run["status"] != "queued" and run["model_calls"] > 0:
+                    await self._interrupted(run)
+        finally:
+            self.stopped = True
+
+    async def _unfinished(self) -> list[dict[str, Any]]:
+        async with self.pool.connection() as conn:
+            return await (await conn.execute(
+                "SELECT id, status, model_calls FROM runs "
+                "WHERE status IN ('queued', 'running', 'waiting_for_model') ORDER BY created_at")).fetchall()
+
+    async def _interrupted(self, run: dict[str, Any]) -> None:
+        await self._fail(run["id"], "interrupted_by_restart",
+                         f"{run['model_calls']} model request(s) had been sent", settling=True)
 
     async def recover(self) -> dict[str, int]:
         """At start-up, before any request: settle the runs the last shutdown or crash cut off."""
-        async with self.pool.connection() as conn:
-            rows = await (await conn.execute(
-                "SELECT id, status, model_calls FROM runs "
-                "WHERE status IN ('queued', 'running', 'waiting_for_model') ORDER BY created_at")).fetchall()
         counts = {"requeued": 0, "interrupted": 0}
-        for run in rows:
+        for run in await self._unfinished():
             if run["status"] == "queued" or run["model_calls"] == 0:
                 await self._transition(run["id"], "queued", payload={"reason": "the service restarted before this "
                                                                      "run called the model, so it starts again"})
                 self.start(run["id"])
                 counts["requeued"] += 1
             else:
-                await self._fail(run["id"], "interrupted_by_restart",
-                                 f"{run['model_calls']} model request(s) had been sent")
+                await self._interrupted(run)
                 counts["interrupted"] += 1
         return counts
 
@@ -157,20 +183,32 @@ class Executor:
         except ToolCallError as e:
             raise ToolsUnavailable(f"the dataset's structure could not be read: {e}") from None
 
+        model = self.model
+        if run["effort"] and hasattr(model, "with_effort"):
+            model = model.with_effort(run["effort"])
+
         async def call(messages: list, schemas: list, step: int) -> ModelReply:
-            return await self._call_model(run_id, messages, schemas, step=step)
+            return await self._call_model(model, run_id, messages, schemas, step=step)
 
         async def emit(type_: str, payload: dict[str, Any]) -> None:
             await self._event(run_id, type_, payload)
 
         paused = run["clarification"] or {}
+        system_prompt = build_system_prompt(context, rule)
+        history = run["messages"] or None  # set if the run paused for a clarification
+        if run["follows"] and not history:
+            async with self.pool.connection() as conn:
+                turns = await earlier_turns(conn, run["follows"])
+            history = [{"role": "system", "content": system_prompt}, *as_messages(turns),
+                       {"role": "user", "content": run["question"]}]
         return await run_loop(
-            question=run["question"], system_prompt=build_system_prompt(context, rule), dataset=run["dataset"],
+            question=run["question"], system_prompt=system_prompt, dataset=run["dataset"],
             rule=rule, call_model=call, tools=AskFirst(tools, context), tool_schemas=tools.schemas, emit=emit,
             check_rule=_rule_checker(context, tools), max_steps=self.settings.max_steps,
             resend_reasoning=self.settings.resend_reasoning,
             max_tool_calls_per_reply=self.settings.max_tool_calls_per_reply, rule_repairs=RULE_REPAIRS,
-            clarify=context.clarification, history=run["messages"] or None, steps_done=paused.get("step", 0))
+            clarify=context.clarification, unit_unknown=context.unit_unknown,
+            history=history, steps_done=paused.get("step", 0))
 
     async def _finish(self, run_id: Any, result: LoopResult) -> None:
         messages = Jsonb(self.redact(result.messages))
@@ -184,7 +222,7 @@ class Executor:
                 run_id, result.status, messages=messages, finished_at=_NOW, answer=Jsonb(self.redact(result.answer)),
                 rule_check=Jsonb(self.redact(result.rule_check)) if result.rule_check else None)
 
-    async def _call_model(self, run_id: Any, messages: list, tools: list, *, step: int) -> ModelReply:
+    async def _call_model(self, model: Model, run_id: Any, messages: list, tools: list, *, step: int) -> ModelReply:
         waiting_event = {"limit": self.gate.limit}
 
         async def on_wait():
@@ -196,6 +234,8 @@ class Executor:
         @asynccontextmanager
         async def slot():
             async with self.gate.slot(on_wait=on_wait, on_acquire=on_acquire):
+                if self.stopping:
+                    raise asyncio.CancelledError
                 await self._record_sending(run_id, step)
                 yield
 
@@ -203,7 +243,7 @@ class Executor:
             await self._event(run_id, "model_retry",
                               {"attempt": attempt, "wait_seconds": round(wait, 2), "error": err.type, "detail": err.detail})
 
-        reply, attempts = await call_model(self.model, messages, tools, slot=slot, on_retry=on_retry)
+        reply, attempts = await call_model(model, messages, tools, slot=slot, on_retry=on_retry)
         await self._record_reply(run_id, reply, step, attempts)
         return reply
 
@@ -212,15 +252,18 @@ class Executor:
     async def _claim(self, run_id: Any) -> dict[str, Any] | None:
         async with self.pool.connection() as conn, conn.transaction():
             run = await (await conn.execute(
-                "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, now()) "
-                "WHERE id = %s AND status = 'queued' RETURNING *", (run_id,))).fetchone()
+                "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, now()), model = %s "
+                "WHERE id = %s AND status = 'queued' RETURNING *", (getattr(self.model, "model_id", None), run_id))).fetchone()
             if run:
                 await append_event(conn, run_id, "status", {"status": "running"}, redact=self.redact)
             return run
 
     async def _transition(self, run_id: Any, status: str, *, event: str = "status",
-                          payload: dict[str, Any] | None = None, **fields: Any) -> bool:
-        """Change the status and log it, together. Does nothing to a run that has finished."""
+                          payload: dict[str, Any] | None = None, settling: bool = False, **fields: Any) -> bool:
+        """Change the status and log it, together. Does nothing to a run that has finished, or
+        while stopping: a run cut off by the stop must not record that as its own failure."""
+        if self.stopping and not settling:
+            return False
         fields = {"status": status, **fields}
         sets = [sql.SQL("{} = {}").format(sql.Identifier(k), sql.SQL("now()") if v is _NOW else sql.Placeholder(k))
                 for k, v in fields.items()]

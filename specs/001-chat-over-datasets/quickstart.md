@@ -16,11 +16,12 @@
    ```bash
    docker compose exec db /admin/add-batch.sh
    docker compose exec backend run-question 1
+   docker compose exec backend run-question 2
    ```
    Expected:
    - no clarification (it's remembered)
    - a trace printed line by line, then the answer and "rule check: passed", exit code 0
-   - "Wild Tides" (artist 251) is now eligible
+   - "Wild Tides" (artist 251) is now eligible for question 1, and leads question 2 with 15 plays
    - two entries for question 1 in `list-runs` and in the client history
 4. **Second dataset:**
    ```bash

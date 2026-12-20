@@ -109,6 +109,13 @@ CATALOGUE: dict[str, Failure] = {
             "Check the trace for the query errors, then rephrase the question or run it again.",
         ),
         Failure(
+            "unbacked_answer",
+            "The model's answer contained a column or figure that is in no query result, even after it was asked to fix it.",
+            "The answer was withheld, because it could be wrong.",
+            "The model calls in this run were billed.",
+            "Run the question again, or name the exact columns you want. The trace shows what could not be matched.",
+        ),
+        Failure(
             "no_valid_answer",
             "The model's final answer did not have the required structure, even after it was asked to fix it.",
             "No usable answer was produced.",

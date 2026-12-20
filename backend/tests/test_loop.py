@@ -49,6 +49,12 @@ PLAYLIST_ANSWER = {"headline": "Here is a 29-minute playlist.", "kind": "recomme
                    "field_mapping": MAPPING}
 
 
+# What the model had already looked up when it picked the playlist.
+LOOKED_UP = {"role": "tool", "tool_call_id": "c-0", "content": json.dumps({
+    "columns": ["id", "name", "minutes"], "sources": [["tracks.id"], ["tracks.title"], ["tracks.length"]],
+    "rows": [[101, "Song", 29]]})}
+
+
 class Run:
     """One loop run with fakes, and what it recorded."""
 
@@ -83,7 +89,8 @@ class Run:
             question=QUESTION, system_prompt=SYSTEM, dataset="music", rule=self.rule,
             call_model=self.call_model, tools=self.tools, tool_schemas=SCHEMAS, emit=self.emit,
             check_rule=self.check_rule, max_steps=self.max_steps, resend_reasoning=self.resend_reasoning,
-            max_tool_calls_per_reply=self.max_tool_calls, rule_repairs=self.rule_repairs)
+            max_tool_calls_per_reply=self.max_tool_calls, rule_repairs=self.rule_repairs,
+            history=[{"role": "user", "content": QUESTION}, LOOKED_UP] if self.rule else None)
         return self.result
 
     def types(self):

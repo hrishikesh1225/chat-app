@@ -38,9 +38,9 @@ def test_max_steps_from_the_environment(monkeypatch):
 
 def test_reasoning_effort(monkeypatch):
     monkeypatch.delenv("REASONING_EFFORT", raising=False)
-    assert load_settings().reasoning_effort is None
-    monkeypatch.setenv("REASONING_EFFORT", "Low")
     assert load_settings().reasoning_effort == "low"
+    monkeypatch.setenv("REASONING_EFFORT", "High")
+    assert load_settings().reasoning_effort == "high"
     monkeypatch.setenv("REASONING_EFFORT", "lots")
     with pytest.raises(ConfigError):
         load_settings()

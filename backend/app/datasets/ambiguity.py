@@ -10,6 +10,10 @@ milliseconds). So discovery flags two kinds of field, with plain rules:
               (played_at, logged_at): two clocks for what looks like the same event. Times
               that are far apart (rental_date, return_date) are different events, not a puzzle.
 
+Names can't all be listed, so there is a second check that doesn't depend on them. When a query
+converts a plain number (divides it by 60, say) or an answer gives it a unit, and nothing states
+that column's unit, the model is guessing, and it has to ask first (`converted_column`, `is_physical`).
+
 A flag is only a question waiting to be asked. The user sees it when a query first touches
 the field (datasets/context.py), answers once, and the answer is kept for the dataset.
 """
@@ -28,8 +32,10 @@ _WEIGHT = ["grams", "kilograms", "pounds"]
 _SIZE = ["bytes", "kilobytes", "megabytes"]
 
 QUANTITIES: dict[str, list[str]] = {
-    **dict.fromkeys(("length", "len", "duration", "dur", "runtime", "time", "elapsed", "latency"), _TIME),
-    **dict.fromkeys(("amount", "amt", "price", "cost", "revenue", "fee", "fare", "salary", "balance"), _MONEY),
+    **dict.fromkeys(("length", "len", "duration", "dur", "runtime", "time", "elapsed", "latency",
+                     "took", "taken", "lasted", "delay", "wait"), _TIME),
+    **dict.fromkeys(("amount", "amt", "price", "cost", "revenue", "fee", "fare", "salary", "balance",
+                     "paid", "spend", "charge", "income"), _MONEY),
     **dict.fromkeys(("distance", "dist", "height", "width", "depth"), _DISTANCE),
     **dict.fromkeys(("weight", "mass"), _WEIGHT),
     "size": _SIZE,
@@ -76,6 +82,46 @@ def unit_flags(table: dict[str, Any]) -> list[dict[str, Any]]:
             "options": options, "reason": "a number with no stated unit",
         })
     return flags
+
+
+def unstated_numbers(table: dict[str, Any]) -> list[str]:
+    """Numeric columns whose unit nothing states: no unit word, comment or link, and not an id."""
+    linked = {fk["column"] for fk in table.get("foreign_keys", [])}
+    return [c["name"] for c in table["columns"]
+            if c["type"] in _NUMERIC and not c.get("comment") and c["name"] not in linked
+            and "id" not in words(c["name"]) and not _UNIT_WORDS & set(_without_minimum(words(c["name"])))]
+
+
+_FACTOR = r"(?:60|1440|3600|86400|1000|1000000|60000|3600000|86400000|1024|1048576)(?:\.0*)?\b"
+
+
+def converted_column(text: str, columns: list[str]) -> str | None:
+    """The first of these columns that the SQL converts between units: sum(took) / 60.0"""
+    for c in columns:
+        name = rf'(?<!\w)"?{re.escape(c)}"?(?!\w)(?!\s*\()'
+        after = rf"{name}(?:\s*\)|\s*::\s*\w+)*\s*(?:[*/]\s*\(?\s*{_FACTOR}|\*\s*interval\b)"
+        before = rf"(?:\b{_FACTOR}|\binterval\s*'[^']*')\s*\*\s*\(*\s*(?:(?:sum|avg|min|max)\s*\(\s*)?(?:\w+\.)?{name}"
+        for m in re.finditer(f"{after}|{before}", text, re.I):
+            if not re.search(r"\bcount\s*\(\s*(?:distinct\s+)?(?:\w+\.)?$", text[:m.start()], re.I):
+                return c
+    return None
+
+
+def unstated_flag(table: str, column: str, samples: list[Any] = ()) -> dict[str, Any]:
+    field = f"{table}.{column}"
+    sample = ", ".join(str(s) for s in samples[:3])
+    return {"field": field, "kind": "unit", "table": table, "columns": [column],
+            "question": f"What unit is {field} in?" + (f" Example values: {sample}." if sample else ""),
+            "options": _TIME, "reason": "a number with no stated unit"}
+
+
+_PHYSICAL = ({*_TIME, *_MONEY, *_DISTANCE, *_WEIGHT, *_SIZE} | {u[:-1] for u in (*_TIME, *_DISTANCE, *_WEIGHT, *_SIZE)}
+             | (_UNIT_WORDS - {"pct", "percent"}) | {"$", "₹", "€", "£", "rs", "dollar", "rupee", "pounds sterling"})
+
+
+def is_physical(unit: Any) -> bool:
+    """Is this the unit of a measurement ("minutes", "kg"), not of a count ("plays")?"""
+    return str(unit or "").strip().lower() in {u.lower() for u in _PHYSICAL}
 
 
 def timestamp_candidates(table: dict[str, Any]) -> list[str]:

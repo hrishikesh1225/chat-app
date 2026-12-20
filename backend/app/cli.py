@@ -163,6 +163,9 @@ def print_result(run: dict[str, Any]) -> None:
         t = answer.get("table")
         if t:
             print("\n" + table([c["label"] + (f" ({c['unit']})" if c.get("unit") else "") for c in t["columns"]], t["rows"]))
+            known = [c for c in t["columns"] if c.get("sources")]
+            if known:
+                print("\nFrom: " + "; ".join(f"{c['label']} = {', '.join(c['sources'])}" for c in known))
         picks = answer.get("selections")
         if picks:
             print("\n" + table(["#", "Pick", "Why", "Values"], [
@@ -176,6 +179,8 @@ def print_result(run: dict[str, Any]) -> None:
               "\nRule check: FAILED\n" + "\n".join(f"  - {v}" for v in check["violations"]))
     if run.get("failure"):
         print(run["failure"]["message"])
+    if run.get("model") == "demo":
+        print("\nDemo mode: the replies were scripted. No model was used.")
     if run["status"] == "needs_clarification":
         c = run["clarification"]
         print(f"{c['question']}\nOpen {WEB_URL}/#run={run['id']} to answer. The run then continues, "
@@ -202,7 +207,7 @@ def _main(parser: argparse.ArgumentParser, action) -> int:
 def run_question(client: httpx.Client, args: argparse.Namespace, *, sleep=time.sleep) -> int:
     key = args.request_id or str(uuid.uuid4())
     print(f"Request id {key} (to recover this run later: run-question {args.id} --request-id {key})")
-    r = request(client, "POST", f"/api/questions/{args.id}/runs", json={"origin": "cli"},
+    r = request(client, "POST", f"/api/questions/{args.id}/runs", json={"origin": "cli"} | ({"effort": args.effort} if args.effort else {}),
                 headers={"Idempotency-Key": key}, sleep=sleep)
     run = checked(r)
     print(f"{'Started' if r.status_code == 202 else 'Found the original'} run {run['id']}\n  {run['question']}\n")
@@ -228,7 +233,7 @@ def list_runs(client: httpx.Client, args: argparse.Namespace) -> int:
 def show_run(client: httpx.Client, args: argparse.Namespace) -> int:
     run = checked(request(client, "GET", f"/api/runs/{args.id}"))
     print(f"{run['question']}\n{local_time(run['created_at'])}, from {run['origin']}, dataset {run['dataset']}, "
-          f"{run['model_calls']} model call(s)\n")
+          f"{run['model_calls']} model call(s)" + (f", {run['effort']} thinking" if run.get("effort") else "") + "\n")
     for e in run["events"]:
         print_event(e)
     print_result(run)
@@ -247,6 +252,7 @@ def list_questions(client: httpx.Client, args: argparse.Namespace) -> int:
 def run_question_main() -> None:
     p = argparse.ArgumentParser(prog="run-question", description="Run a saved question and follow it.")
     p.add_argument("id", type=int, help="the saved question's id (see list-questions)")
+    p.add_argument("--effort", choices=["low", "high", "max"], help="how hard the model thinks (default: the server's)")
     p.add_argument("--no-follow", action="store_true", help="start it and return at once")
     p.add_argument("--request-id", help="recover the run an earlier command started with this id")
     sys.exit(_main(p, run_question))

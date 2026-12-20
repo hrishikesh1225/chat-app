@@ -72,6 +72,14 @@ CREATE INDEX IF NOT EXISTS runs_status_idx   ON runs (status);
 -- model_calls counts requests sent to the provider, written just before each is sent.
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS clarification jsonb;
 
+-- How hard the model was told to think. NULL only on runs from before this column existed.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS effort text CHECK (effort IN ('low', 'high', 'max', 'none'));
+
+-- A follow-up question names the run it follows. chat_id is the chat's first run (NULL on that run itself).
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS follows uuid REFERENCES runs(id);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS chat_id uuid REFERENCES runs(id);
+CREATE INDEX IF NOT EXISTS runs_chat_idx ON runs (chat_id);
+
 -- The trace: one row per step, numbered 1, 2, 3... within a run. Stored (not only
 -- streamed), so every run, including CLI runs, has its trace in history. `seq` is also
 -- the SSE event id, so a reconnecting client can ask for "everything after 7".
@@ -83,6 +91,9 @@ CREATE TABLE IF NOT EXISTS run_events (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, seq)
 );
+
+-- Which model answered. 'demo' marks runs made without one (DEMO_MODE). NULL on older runs.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text;
 
 -- Seed data. ON CONFLICT DO NOTHING: a restart never duplicates or overwrites it.
 INSERT INTO datasets (name, title) VALUES ('music', 'Listening history (bundled)')
@@ -98,6 +109,13 @@ INSERT INTO saved_questions (id, text, dataset, rule) VALUES (
       "min_minutes": 28, "max_minutes": 30, "unique_by": "artist"}'
 ) ON CONFLICT (id) DO NOTHING;
 
--- The seed used an explicit id, so move the id counter past it: the next saved question gets 2.
+-- The seed used an explicit id, so move the id counter past it.
 SELECT setval(pg_get_serial_sequence('saved_questions', 'id'),
               GREATEST((SELECT max(id) FROM saved_questions), 1));
+
+-- Its answer must change when the demo batch is added: the new artist becomes the most played.
+-- Without a fixed id, so it also reaches a database where the user already saved a question 2.
+INSERT INTO saved_questions (text, dataset)
+SELECT q, 'music' FROM (VALUES ('I''m Asha (listener handle asha_commutes). Who were my 5 most-played artists in the '
+                                'last 2 days, and how many plays did each get?')) AS seed (q)
+WHERE NOT EXISTS (SELECT 1 FROM saved_questions WHERE text = q);

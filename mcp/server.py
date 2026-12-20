@@ -2,9 +2,14 @@
 
 Four tools: list_datasets, list_tables, describe_table, run_query.
 
-Every connection logs in as the `reader` role (SELECT only, read-only sessions,
-5 s timeout). Each tool also opens its own READ ONLY transaction. The server never
-holds the app database's credentials or the superuser's.
+Every connection logs in as the `reader` role (SELECT only, read-only sessions, with a
+time limit) and is reused through a small pool per dataset (pools.py). Each tool also opens
+its own READ ONLY transaction. The server never holds the app database's credentials or
+the superuser's.
+
+Datasets can be large, and their structure is read before every question, so list_tables and
+describe_table never read a whole large table: counts are Postgres's own estimate and
+samples come from the first rows. Anything still too slow is left out, not an error.
 
 Transport: MCP "streamable HTTP" at http://mcp:8001/mcp, stateless, JSON responses.
 """
@@ -26,7 +31,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from psycopg import sql
+from psycopg_pool import PoolTimeout
 
+from columns import trace
+from pools import Pools
 from sqlguard import GuardError, check_select
 
 READER_DSN_TEMPLATE = os.environ.get(
@@ -34,13 +42,19 @@ READER_DSN_TEMPLATE = os.environ.get(
 )
 DATASET_PREFIX = "ds_"
 MAX_ROWS = 200
-STATEMENT_TIMEOUT = "5s"
+QUERY_TIMEOUT = float(os.environ.get("QUERY_TIMEOUT_SECONDS") or 5)
 SAMPLE_VALUES = 5
+SAMPLE_ROWS = 10_000  # samples come from this many rows, not the whole table
+EXACT_COUNT_ROWS = 100_000  # larger tables get an estimated row count
+DETAIL_TIMEOUT = 0.5  # seconds for one count or sample
+DETAIL_BUDGET = 3.0  # seconds for all of them in one tool call
 SAMPLE_MAX_CHARS = 80
 
 READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
 )
+
+pools = Pools(READER_DSN_TEMPLATE, size=int(os.environ.get("DB_POOL_SIZE") or 8))
 
 mcp = MCPServer(
     "boom-data",
@@ -54,25 +68,52 @@ mcp = MCPServer(
 
 # ---------------------------------------------------------------- helpers
 
-def _dsn(database: str) -> str:
-    return READER_DSN_TEMPLATE.format(db=database)
-
-
 @asynccontextmanager
 async def _read_only(database: str) -> AsyncIterator[psycopg.AsyncConnection]:
-    """A reader connection with one READ ONLY transaction and a statement timeout."""
+    """A pooled reader connection with one READ ONLY transaction and a statement timeout."""
+    pool = await pools.get(database)
     try:
-        conn = await psycopg.AsyncConnection.connect(_dsn(database), connect_timeout=5)
-    except psycopg.OperationalError:
+        conn = await pool.getconn()
+    except PoolTimeout:
         # The driver's message includes host names and user names; never pass it on.
-        raise ToolError(f"could not connect to the dataset database '{database}'") from None
+        raise ToolError(f"could not get a connection to the dataset database '{database}'; "
+                        "it is unreachable or very busy") from None
     try:
-        await conn.set_read_only(True)  # psycopg then starts transactions with BEGIN READ ONLY
         async with conn.transaction():
-            await conn.execute(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")
+            await _limit(conn, QUERY_TIMEOUT)
             yield conn
     finally:
-        await conn.close()
+        await pool.putconn(conn)
+
+
+async def _limit(conn: psycopg.AsyncConnection, seconds: float) -> None:
+    await conn.execute(f"SET LOCAL statement_timeout = {max(1, round(seconds * 1000))}")
+
+
+class _Details:
+    """Runs the small extra queries (counts, samples) of one tool call. One that is slow or
+    fails gives None, and once the budget is spent the rest are skipped."""
+
+    def __init__(self, conn: psycopg.AsyncConnection):
+        self.conn = conn
+        self.ends = time.monotonic() + DETAIL_BUDGET
+
+    async def rows(self, query: sql.Composable) -> list[tuple] | None:
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            async with self.conn.transaction():  # a savepoint: a failure doesn't end the tool's transaction
+                await _limit(self.conn, min(DETAIL_TIMEOUT, left))
+                rows = await (await self.conn.execute(query)).fetchall()
+                await _limit(self.conn, QUERY_TIMEOUT)
+                return rows
+        except psycopg.OperationalError as e:
+            if isinstance(e, psycopg.errors.QueryCanceled):
+                return None
+            raise
+        except psycopg.Error:
+            return None
 
 
 def _pg_error(e: psycopg.Error) -> ToolError:
@@ -81,7 +122,7 @@ def _pg_error(e: psycopg.Error) -> ToolError:
     primary = getattr(diag, "message_primary", None) or type(e).__name__
     hint = getattr(diag, "message_hint", None)
     if isinstance(e, psycopg.errors.QueryCanceled):
-        primary = f"query cancelled after {STATEMENT_TIMEOUT} (statement timeout); simplify it or add filters"
+        primary = f"query cancelled after {QUERY_TIMEOUT:g}s (statement timeout); simplify it or add filters"
     return ToolError(f"{primary}" + (f" (hint: {hint})" if hint else ""))
 
 
@@ -158,11 +199,44 @@ async def _tables(conn: psycopg.AsyncConnection) -> dict[str, dict[str, Any]]:
     return tables
 
 
-async def _row_count(conn: psycopg.AsyncConnection, schema: str, table: str) -> int:
-    cur = await conn.execute(
-        sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(schema, table))
-    )
-    return (await cur.fetchone())[0]
+async def _schema(conn: psycopg.AsyncConnection) -> dict[str, dict[str, dict[str, str]]]:
+    """Every readable column, partitions included: {schema: {table: {column: type}}}."""
+    cur = await conn.execute("""
+        SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+        ORDER BY table_schema, table_name, ordinal_position""")
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for schema, table, column, dtype in await cur.fetchall():
+        out.setdefault(schema, {}).setdefault(table, {})[column] = dtype
+    return out
+
+
+async def _estimates(conn: psycopg.AsyncConnection) -> dict[tuple[str, str], int]:
+    """Rows per table as of its last ANALYZE, which attaching runs. Missing for views."""
+    cur = await conn.execute("""
+        SELECT n.nspname, c.relname, c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0""")
+    return {(schema, table): n for schema, table, n in await cur.fetchall()}
+
+
+async def _row_count(details: _Details, estimates: dict[tuple[str, str], int], schema: str, table: str) -> dict[str, Any]:
+    """Exact for small tables; "about" for large ones, to 3 figures; None if it can't be told quickly."""
+    estimate = estimates.get((schema, table))
+    if estimate is None or estimate <= EXACT_COUNT_ROWS:
+        rows = await details.rows(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(schema, table)))
+        if rows:
+            return {"row_count": rows[0][0], "row_count_exact": True}
+    return {"row_count": int(float(f"{estimate:.3g}")) if estimate else None, "row_count_exact": False}
+
+
+async def _samples(details: _Details, table: sql.Identifier, column: sql.Identifier) -> list[Any]:
+    first_rows = sql.SQL("(SELECT {c} FROM {t} LIMIT {n}) AS first_rows WHERE {c} IS NOT NULL LIMIT {k}").format(
+        c=column, t=table, n=sql.Literal(SAMPLE_ROWS), k=sql.Literal(SAMPLE_VALUES))
+    for select in ("SELECT DISTINCT {} FROM ", "SELECT {} FROM "):  # some types, such as json, have no DISTINCT
+        rows = await details.rows(sql.SQL(select).format(column) + first_rows)
+        if rows is not None:
+            return [r[0] for r in rows]
+    return []
 
 
 _FOREIGN_KEYS_SQL = """
@@ -192,18 +266,20 @@ async def list_datasets() -> list[dict[str, str]]:
 async def list_tables(dataset: str) -> list[dict[str, Any]]:
     """List a dataset's tables with their row counts, column names and column types.
 
+    A row count is an estimate when row_count_exact is false: use run_query to count exactly.
     Use describe_table next for sample values and foreign keys before writing a query.
     """
     database = await _database_for(dataset)
     try:
         async with _read_only(database) as conn:
             tables = await _tables(conn)
+            estimates, details = await _estimates(conn), _Details(conn)
             out = []
             for name, t in tables.items():
                 out.append(
                     {
                         "table": name,
-                        "row_count": await _row_count(conn, t["schema"], t["table"]),
+                        **await _row_count(details, estimates, t["schema"], t["table"]),
                         "columns": [{"name": c["name"], "type": c["type"]} for c in t["columns"]],
                     }
                 )
@@ -215,7 +291,8 @@ async def list_tables(dataset: str) -> list[dict[str, Any]]:
 @mcp.tool(annotations=READ_ONLY)
 async def describe_table(dataset: str, table: str) -> dict[str, Any]:
     """Describe one table: each column's type, whether it can be null, and up to 5 distinct
-    sample values, plus the table's foreign keys and row count.
+    sample values, plus the table's foreign keys and row count (an estimate when row_count_exact is
+    false). Samples come from the first rows, so they don't show every value.
 
     Samples help interpret a column, for example whether a number is seconds or milliseconds.
     Units are not stored in the database: if a column's meaning or unit is unclear, say so.
@@ -229,16 +306,12 @@ async def describe_table(dataset: str, table: str) -> dict[str, Any]:
                 raise ToolError(f"unknown table '{table}' in dataset '{dataset}'; tables: {known}")
             t = tables[table]
             ident = sql.Identifier(t["schema"], t["table"])
+            details = _Details(conn)
+            count = await _row_count(details, await _estimates(conn), t["schema"], t["table"])
             columns = []
             for c in t["columns"]:
-                col = sql.Identifier(c["name"])
-                cur = await conn.execute(
-                    sql.SQL("SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL LIMIT {n}").format(
-                        c=col, t=ident, n=sql.Literal(SAMPLE_VALUES)
-                    )
-                )
                 samples = []
-                for (v,) in await cur.fetchall():
+                for v in await _samples(details, ident, sql.Identifier(c["name"])):
                     v = _jsonable(v)
                     if isinstance(v, str) and len(v) > SAMPLE_MAX_CHARS:
                         v = v[:SAMPLE_MAX_CHARS] + "…"
@@ -251,7 +324,7 @@ async def describe_table(dataset: str, table: str) -> dict[str, Any]:
             ]
             return {
                 "table": table,
-                "row_count": await _row_count(conn, t["schema"], t["table"]),
+                **count,
                 "columns": columns,
                 "foreign_keys": fks,
             }
@@ -271,17 +344,23 @@ async def execute_query(dataset: str, query: str, *, guard: bool = True) -> dict
     started = time.perf_counter()
     try:
         async with _read_only(database) as conn:
+            sources = trace(query, await _schema(conn)) if guard else []
             cur = await conn.execute(query)
             if cur.description is None:
                 raise ToolError("the statement returned no rows to read")
             columns = [d.name for d in cur.description]
             rows = await cur.fetchmany(MAX_ROWS + 1)
+    except GuardError as e:
+        raise ToolError(str(e)) from None
     except psycopg.Error as e:
         raise _pg_error(e) from None
+    if guard and len(sources) != len(columns):
+        raise ToolError("could not trace this query's columns; name each column instead of using *")
     truncated = len(rows) > MAX_ROWS
     rows = rows[:MAX_ROWS]
     return {
         "columns": columns,
+        "sources": sources,
         "rows": [[_jsonable(v) for v in r] for r in rows],
         "row_count": len(rows),
         "truncated": truncated,
@@ -293,9 +372,10 @@ async def execute_query(dataset: str, query: str, *, guard: bool = True) -> dict
 async def run_query(dataset: str, sql: str) -> dict[str, Any]:
     """Run ONE read-only SELECT (PostgreSQL 16 syntax) against a dataset.
 
-    Returns column names and at most 200 rows; `truncated` is true if there were more,
+    Returns column names, the real columns each one comes from (`sources`; empty means you typed
+    the value in, so it is not data), and at most 200 rows; `truncated` is true if there were more,
     so aggregate or filter in SQL instead of reading raw rows. Writes, multiple statements
-    and settings changes are rejected. Queries are cancelled after 5 seconds.
+    and settings changes are rejected. Slow queries are cancelled (after 5 seconds by default).
     """
     return await execute_query(dataset, sql)
 
@@ -313,15 +393,20 @@ def _transport_security() -> TransportSecuritySettings:
     )
 
 
-if __name__ == "__main__":
-    import anyio
-
-    anyio.run(
-        lambda: mcp.run_streamable_http_async(
+async def main() -> None:
+    try:
+        await mcp.run_streamable_http_async(
             host="0.0.0.0",
             port=int(os.environ.get("MCP_PORT", "8001")),
             stateless_http=True,
             json_response=True,
             transport_security=_transport_security(),
         )
-    )
+    finally:
+        await pools.close()
+
+
+if __name__ == "__main__":
+    import anyio
+
+    anyio.run(main)

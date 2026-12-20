@@ -53,6 +53,10 @@ Datasets live in their own databases (`ds_music`, `ds_pagila`) and are never wri
 | rule_check | jsonb null | `{passed, violations[], checked_at, data}` |
 | clarification | jsonb null | the question a paused run waits on: `{field, question, options, why, tool_call_id, step}` |
 | failure | jsonb null | `{type, message, detail}`; the detail is shown only in the trace |
+| follows | uuid null | the run a follow-up question continues |
+| chat_id | uuid null | the first run of that chat; null on the first run itself |
+| effort | text null | thinking level used: low, high, max or none |
+| model | text null | the model version that worked the run; `demo` if replies were scripted (D70); null on older runs |
 | model_calls | int | requests sent to the provider, counted just before each one leaves; 0 means nothing can have been billed |
 | tokens | jsonb | prompt / completion / cached totals |
 | created_at, started_at, finished_at | timestamptz | |

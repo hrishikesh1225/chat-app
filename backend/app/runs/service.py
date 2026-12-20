@@ -61,7 +61,8 @@ def request_hash(request: dict[str, Any]) -> str:
 
 async def create_run(conn: AsyncConnection, *, idempotency_key: str | None, request: dict[str, Any],
                      question: str, dataset: str, rule: dict[str, Any] | None, origin: str,
-                     saved_question_id: int | None = None) -> CreateResult:
+                     saved_question_id: int | None = None, effort: str | None = None,
+                     follows: Any = None, chat_id: Any = None) -> CreateResult:
     """Create the run for this key, or return the one an earlier copy created.
 
     `request` is the body exactly as the client sent it (used only for the hash). The
@@ -74,13 +75,14 @@ async def create_run(conn: AsyncConnection, *, idempotency_key: str | None, requ
     async with conn.transaction():
         cur = await conn.execute(
             """
-            INSERT INTO runs (idempotency_key, request_hash, origin, saved_question_id, question, dataset, rule)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO runs (idempotency_key, request_hash, origin, saved_question_id, question, dataset, rule, effort,
+                              follows, chat_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING *
             """,
             (idempotency_key, fingerprint, origin, saved_question_id, question, dataset,
-             Jsonb(rule) if rule is not None else None),
+             Jsonb(rule) if rule is not None else None, effort, follows, chat_id),
         )
         created = await cur.fetchone()
         if created:

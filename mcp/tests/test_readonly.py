@@ -12,6 +12,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 import server
+from pools import Pools
 
 pytestmark = pytest.mark.skipif(
     "READER_DSN_TEMPLATE" not in os.environ, reason="needs the Compose database"
@@ -19,7 +20,14 @@ pytestmark = pytest.mark.skipif(
 
 
 def run(coro_fn, *args, **kwargs):
-    return anyio.run(lambda: coro_fn(*args, **kwargs))
+    """Each call gets its own event loop, so it also needs its own pools."""
+    async def call():
+        server.pools = Pools(server.READER_DSN_TEMPLATE, size=8)
+        try:
+            return await coro_fn(*args, **kwargs)
+        finally:
+            await server.pools.close()
+    return anyio.run(call)
 
 
 def test_lists_the_bundled_dataset():

@@ -1,5 +1,6 @@
 # One command from a fresh clone: `docker compose up --build --wait`, then open http://localhost:8000
-# Only SARVAM_API_KEY is required (in .env). Every other value has a local default.
+# Only SARVAM_API_KEY is required (in .env), or DEMO_MODE=on to try the app without a key.
+# Every other value has a local default.
 
 x-db-passwords: &db-passwords
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
@@ -29,6 +30,8 @@ services:
     environment:
       # The MCP server only ever connects as `reader` (SELECT-only role).
       READER_DSN_TEMPLATE: postgresql://reader:${READER_PASSWORD:-reader}@db:5432/{db}
+      QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-5}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
     depends_on:
       db:
         condition: service_healthy
@@ -51,14 +54,16 @@ services:
     restart: unless-stopped
     environment:
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
-      MODEL_ID: ${MODEL_ID:-deepseekv4.1-flash-1017}
+      MODEL_ID: ${MODEL_ID:-deepseekv4.1-flash-1214}
       SARVAM_BASE_URL: ${SARVAM_BASE_URL:-https://api.sarvam.ai}
       MAX_MODEL_CALLS: ${MAX_MODEL_CALLS:-2}
       MAX_STEPS: ${MAX_STEPS:-16}
       MAX_TOOL_CALLS_PER_REPLY: ${MAX_TOOL_CALLS_PER_REPLY:-8}
+      QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-5}
       MAX_OUTPUT_TOKENS: ${MAX_OUTPUT_TOKENS:-8192}
-      REASONING_EFFORT: ${REASONING_EFFORT:-}
+      REASONING_EFFORT: ${REASONING_EFFORT:-low}
       RESEND_REASONING: ${RESEND_REASONING:-on}
+      DEMO_MODE: ${DEMO_MODE:-off}
       APP_DSN: postgresql://app_user:${APP_DB_PASSWORD:-app}@db:5432/app
       READER_DSN_TEMPLATE: postgresql://reader:${READER_PASSWORD:-reader}@db:5432/{db}
       MCP_URL: http://mcp:8001/mcp
@@ -68,6 +73,14 @@ services:
         condition: service_healthy
       mcp:
         condition: service_healthy
+
+  page-tests:                                   # docker compose run --rm page-tests
+    profiles: [test]                            # never started by `docker compose up`
+    image: node:24-alpine
+    working_dir: /srv
+    volumes:
+      - ./backend:/srv:ro
+    command: node --test tests/js/view.test.mjs
 
 volumes:
   pgdata:

@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.agent.tools import ToolCallError, ToolsUnavailable
 from app.datasets.context import sync_datasets
 from app.rules.spec import check_rule_spec
+from app.runs.chat import MAX_QUESTIONS, questions_so_far
 from app.runs.service import IdempotencyKeyReused, InvalidIdempotencyKey, create_run
 
 router = APIRouter(prefix="/api")
@@ -31,7 +32,14 @@ router = APIRouter(prefix="/api")
 # What a client sees of a run. Internal columns (the key, the hash, the model
 # conversation) stay out.
 RUN_FIELDS = ["id", "status", "origin", "question", "dataset", "saved_question_id", "rule", "created_at",
-              "started_at", "finished_at", "answer", "rule_check", "failure", "clarification", "model_calls", "tokens"]
+              "started_at", "finished_at", "answer", "rule_check", "failure", "clarification", "model_calls", "tokens", "effort", "model",
+              "follows"]
+
+# `none` is left out: with no thinking at all, the model can't finish harder questions (D57).
+Effort = Literal["low", "high", "max"]
+
+
+FINISHED = ("succeeded", "succeeded_rule_failed", "failed")
 
 
 class RunRequest(BaseModel):
@@ -39,6 +47,8 @@ class RunRequest(BaseModel):
     dataset: str = Field(min_length=1, max_length=100)
     rule: dict[str, Any] | None = None
     origin: Literal["web", "cli", "api"] = "api"
+    effort: Effort | None = None  # None: the server's default
+    follows: uuid.UUID | None = None  # the run this question follows up on
 
     _rule = field_validator("rule")(check_rule_spec)
 
@@ -57,6 +67,7 @@ class ClarificationRequest(BaseModel):
 
 class SavedRunRequest(BaseModel):
     origin: Literal["web", "cli"] = "web"
+    effort: Effort | None = None
 
 
 def _error(status: int, error: str, message: str) -> JSONResponse:
@@ -64,14 +75,16 @@ def _error(status: int, error: str, message: str) -> JSONResponse:
 
 
 def _public(run: dict[str, Any]) -> dict[str, Any]:
-    return {k: run.get(k) for k in RUN_FIELDS}
+    return {**{k: run.get(k) for k in RUN_FIELDS}, "chat_id": run.get("chat_id") or run["id"]}
 
 
 async def _create(request: Request, key: str | None, client_body: dict[str, Any], **fields: Any) -> JSONResponse:
     ctx = request.app.state.ctx
+    effort = client_body.get("effort") or ctx.settings.reasoning_effort
+    client_body = {k: v for k, v in client_body.items() if k not in ("effort", "follows") or v is not None}
     try:
         async with ctx.pool.connection() as conn:
-            result = await create_run(conn, idempotency_key=key, request=client_body, **fields)
+            result = await create_run(conn, idempotency_key=key, request=client_body, effort=effort, **fields)
     except InvalidIdempotencyKey as e:
         return _error(400, "missing_idempotency_key", str(e))
     except IdempotencyKeyReused as e:
@@ -98,8 +111,23 @@ async def post_run(body: RunRequest, request: Request,
                    idempotency_key: str | None = Header(default=None)) -> JSONResponse:
     if not await _dataset_known(request.app.state.ctx, body.dataset):
         return _error(422, "unknown_dataset", f"No dataset called {body.dataset!r}. GET /api/datasets lists them.")
-    return await _create(request, idempotency_key, body.model_dump(), question=body.question,
-                         dataset=body.dataset, rule=body.rule, origin=body.origin)
+    chat_id = None
+    if body.follows:
+        async with request.app.state.ctx.pool.connection() as conn:
+            before = await (await conn.execute("SELECT id, chat_id, status, dataset FROM runs WHERE id = %s",
+                                               (body.follows,))).fetchone()
+            asked = await questions_so_far(conn, body.follows)
+        if not before:
+            return _error(404, "run_not_found", f"No run with id {body.follows} to follow up on.")
+        if before["dataset"] != body.dataset:
+            return _error(422, "other_dataset", f"This chat is about {before['dataset']!r}. Start a new chat for another dataset.")
+        if before["status"] not in FINISHED:
+            return _error(409, "not_finished", "The last question in this chat isn't finished yet.")
+        if asked >= MAX_QUESTIONS:
+            return _error(409, "chat_full", f"This chat has reached its limit of {MAX_QUESTIONS} questions. Start a new chat.")
+        chat_id = before["chat_id"] or before["id"]
+    return await _create(request, idempotency_key, body.model_dump(mode="json"), question=body.question,
+                         dataset=body.dataset, rule=body.rule, origin=body.origin, follows=body.follows, chat_id=chat_id)
 
 
 @router.post("/questions/{question_id}/runs")
@@ -119,11 +147,12 @@ async def post_saved_question_run(question_id: int, request: Request, body: Save
 
 @router.get("/runs")
 async def list_runs(request: Request, limit: int = Query(50, ge=1, le=500),
-                    question_id: int | None = None) -> dict[str, Any]:
+                    question_id: int | None = None, chat_id: uuid.UUID | None = None) -> dict[str, Any]:
     async with request.app.state.ctx.pool.connection() as conn:
         cur = await conn.execute(
             "SELECT * FROM runs WHERE (%(q)s::int IS NULL OR saved_question_id = %(q)s) "
-            "ORDER BY created_at DESC, id LIMIT %(limit)s", {"q": question_id, "limit": limit})
+            "AND (%(chat)s::uuid IS NULL OR coalesce(chat_id, id) = %(chat)s) "
+            "ORDER BY created_at DESC, id LIMIT %(limit)s", {"q": question_id, "chat": chat_id, "limit": limit})
         runs = await cur.fetchall()
     return jsonable_encoder({"runs": [_public(r) for r in runs]})
 

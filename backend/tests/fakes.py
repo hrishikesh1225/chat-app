@@ -136,4 +136,7 @@ class FakeTools:
         if name not in self.results:
             raise KeyError(f"FakeTools has no result for {name!r}")
         result = self.results[name]
-        return result(arguments) if callable(result) else result
+        result = result(arguments) if callable(result) else result
+        if isinstance(result, dict) and "rows" in result:  # the real server says where each column comes from
+            result = {"sources": [["table.column"]] * len(result["columns"]), **result}
+        return result

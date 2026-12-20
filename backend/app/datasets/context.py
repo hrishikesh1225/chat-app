@@ -23,9 +23,10 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from app.agent.tools import ToolCallError
-from app.datasets.ambiguity import SAME_EVENT_SECONDS, timestamp_candidates, timestamp_flag, unit_flags
+from app.datasets.ambiguity import (SAME_EVENT_SECONDS, converted_column, timestamp_candidates, timestamp_flag,
+                                    unit_flags, unstated_flag, unstated_numbers)
 
-PROFILE_VERSION = 1  # raise when the flag rules change, so cached profiles are rebuilt
+PROFILE_VERSION = 2  # raise when the flag rules change, so cached profiles are rebuilt
 MAX_PROFILED_TABLES = 60
 
 
@@ -61,6 +62,11 @@ class DatasetContext:
         own wording and options, so the question always names the field."""
         name = str(asked.get("field") or "").strip()
         flag = self.flag_for(name)
+        if not flag:  # the model may leave the table out, or word the question loosely
+            matches = [(t, c) for t in self.tables for c in unstated_numbers(t)
+                       if name.lower() in (c.lower(), f"{t['table']}.{c}".lower())]
+            if len(matches) == 1:
+                flag = self._unstated(*matches[0])
         key = flag["field"] if flag else name
         if flag:
             asked = {**asked, "field": key, "question": flag["question"], "options": flag["options"]}
@@ -78,7 +84,23 @@ class DatasetContext:
             # `length(` is the Postgres function, not the column
             if reads_all or any(re.search(rf"\b{re.escape(c)}\b(?!\s*\()", text, re.I) for c in f["columns"]):
                 return f
+        for t in self.tables:  # any other number the query converts, whatever it is called
+            name = t["table"]
+            if re.search(rf"\b{re.escape(name.rsplit('.', 1)[-1])}\b", text, re.I):
+                column = converted_column(text, [c for c in unstated_numbers(t) if f"{name}.{c}" not in self.meanings])
+                if column:
+                    return self._unstated(t, column)
         return None
+
+    def _unstated(self, table: dict[str, Any], column: str) -> dict[str, Any]:
+        samples = next((c.get("samples", []) for c in table["columns"] if c["name"] == column), [])
+        return self.flag_for(f"{table['table']}.{column}") or unstated_flag(table["table"], column, samples)
+
+    def unit_unknown(self, source: str) -> bool:
+        """Is `table.column` a number whose unit neither the database nor the user has stated?"""
+        table, _, column = source.rpartition(".")
+        return any(t["table"].rsplit(".", 1)[-1] == table and column in unstated_numbers(t)
+                   and f"{t['table']}.{column}" not in self.meanings for t in self.tables)
 
 
 class AskFirst:
@@ -116,7 +138,11 @@ async def _same_event_columns(tools: Tools, dataset: str, table: dict[str, Any])
             "(SELECT {a}::timestamp AS a, {b}::timestamp AS b FROM {t} "
             "WHERE {a} IS NOT NULL AND {b} IS NOT NULL LIMIT 5000) s"
         ).format(a=sql.Identifier(a), b=sql.Identifier(b), t=table_identifier(table["table"]))
-        result = await tools.call("run_query", {"dataset": dataset, "sql": query.as_string(None)})
+        try:
+            result = await tools.call("run_query", {"dataset": dataset, "sql": query.as_string(None)})
+        except ToolCallError:  # too slow to compare, as a heavy view can be: ask the user
+            close += [c for c in (a, b) if c not in close]
+            continue
         gap = result["rows"][0][0] if result["rows"] else None
         if gap is not None and float(gap) <= SAME_EVENT_SECONDS:
             close += [c for c in (a, b) if c not in close]

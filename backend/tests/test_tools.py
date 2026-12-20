@@ -122,7 +122,7 @@ async def test_the_loop_with_the_real_tools_and_a_fake_model():
     assert result.status == "succeeded"
     tool_msg = model.calls[1][-1]
     assert tool_msg["role"] == "tool" and '"row_count": 1' in tool_msg["content"]
-    assert ("tool_call_finished", {"step": 1, "tool": "run_query", "ok": True, "summary": "1 rows"}) in events
+    assert ("tool_call_finished", {"step": 1, "tool": "run_query", "ok": True, "summary": "1 row"}) in events
 
 
 async def test_discovery_flags_the_bundled_datasets_two_unclear_fields(connect):

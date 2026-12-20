@@ -17,6 +17,7 @@ any model (real or fake), so the same retry and limit code runs in the credit-fr
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -83,6 +84,7 @@ class Model(Protocol):
 
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelReply: ...
 
+    # Optional: `with_effort(effort)`, the same model at another thinking level.
     # Optional: `configured` (bool). False means a call can't be made at all, e.g. no API key.
 
 
@@ -206,6 +208,12 @@ class SarvamModel:
     @property
     def configured(self) -> bool:
         return bool(self._api_key)
+
+    def with_effort(self, effort: str) -> SarvamModel:
+        """The same model and connections, told to think this hard."""
+        other = copy.copy(self)
+        other.reasoning_effort = effort
+        return other
 
     async def aclose(self) -> None:
         await self._client.aclose()

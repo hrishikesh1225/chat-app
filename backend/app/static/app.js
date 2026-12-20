@@ -2,17 +2,13 @@
 // page never stops a run. Text from the model or the data is only ever set as text, never
 // as HTML, so it can't run as code.
 
+import { ACTIVE, STATUS, changes, isNumber, questionToSave, sendUntilConfirmed, show, title, traceItems, withUnit } from "./view.js";
+
 const $ = (id) => document.getElementById(id);
-const ACTIVE = new Set(["queued", "running", "waiting_for_model"]);
-const STATUS = {
-  queued: ["Queued", ""], running: ["Working", ""], waiting_for_model: ["Waiting for a model slot", ""],
-  needs_clarification: ["Needs your answer", "warn"], succeeded: ["Answered", "ok"],
-  succeeded_rule_failed: ["Breaks the rule", "bad"], failed: ["Failed", "bad"],
-};
 const TRACE_TYPES = ["status", "waiting_for_model", "model_call_started", "model_call_finished", "model_retry", "model_note",
   "tool_call_started", "tool_call_finished", "clarification_requested", "clarification_answered", "rule_check"];
 
-const state = { run: null, events: [], stream: null, questions: [], runs: [], showTrace: null };
+const state = { turns: [], ticket: 0, busy: false, maxQuestions: 7, questions: [], runs: [] };
 
 // ---------------------------------------------------------------- small helpers
 
@@ -20,18 +16,29 @@ function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k === "class") node.className = v;
+    else if (k === "style") node.style.cssText = v;
     else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
     else if (v !== undefined && v !== null) node[k] = v;
   }
   node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
   return node;
 }
-const when = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-const pill = (status) => el("span", { class: `pill ${STATUS[status][1]}` }, STATUS[status][0]);
-const isNumber = (v) => typeof v === "number" || (typeof v === "string" && /^-?[\d,]+(\.\d+)?$/.test(v));
-const show = (v) => (typeof v === "number" ? v.toLocaleString(undefined, { maximumFractionDigits: 2, useGrouping: Math.abs(v) >= 10000 })
-  : v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+
+// Redraw a part of the page only when what it shows has changed, so nothing flickers.
+function fill(node, data, draw) {
+  const key = JSON.stringify(data) ?? "";
+  if (!node || node.dataset.key === key) return;
+  node.dataset.key = key;
+  node.replaceChildren(...[draw()].flat().filter(Boolean));
+}
+
+const when = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+const hour = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const seconds = (from, to) => (new Date(to) - new Date(from)) / 1000;
+function day(iso) {
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(iso).setHours(0, 0, 0, 0)) / 86400000);
+  return days === 0 ? "Today" : days === 1 ? "Yesterday" : new Date(iso).toLocaleDateString([], { day: "numeric", month: "long" });
+}
 
 function notice(text) {
   $("notice").textContent = text || "";
@@ -60,27 +67,20 @@ async function startRun(path, body, pending = { key: newKey(), path, body }) {
   localStorage.setItem("pending", JSON.stringify(pending));
   setBusy(true);
   try {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        const run = await api(pending.path, { method: "POST", body: pending.body, headers: { "Idempotency-Key": pending.key } });
-        localStorage.removeItem("pending");
-        notice("");
-        await openRun(run.id);
-        return true;
-      } catch (error) {
-        if (error.status && error.status < 500) {
-          localStorage.removeItem("pending");
-          notice(error.message);
-          return false;
-        }
-        if (attempt === 6) {
-          notice("The backend can't be reached. Reload the page when it is back, and this same request will be sent again.");
-          return false;
-        }
-        notice("Connection lost. Retrying the same request; it won't run twice.");
-        await new Promise((done) => setTimeout(done, Math.min(1000 * 2 ** attempt, 8000)));
-      }
-    }
+    const run = await sendUntilConfirmed(
+      () => api(pending.path, { method: "POST", body: pending.body, headers: { "Idempotency-Key": pending.key } }),
+      { pause: (ms) => new Promise((done) => setTimeout(done, ms)),
+        onRetry: () => notice("Connection lost. Retrying the same request; it won't run twice.") });
+    localStorage.removeItem("pending");
+    notice("");
+    await openRun(run.id);
+    return true;
+  } catch (error) {
+    const refused = error.status && error.status < 500;
+    if (refused) localStorage.removeItem("pending");
+    notice(refused ? error.message
+      : "The backend can't be reached. Reload the page when it is back, and this same request will be sent again.");
+    return false;
   } finally {
     setBusy(false);
     refreshLists();
@@ -88,12 +88,14 @@ async function startRun(path, body, pending = { key: newKey(), path, body }) {
 }
 
 function setBusy(busy) {
-  document.querySelectorAll("#ask, .starts-run").forEach((b) => { b.disabled = busy; });
+  state.busy = busy;
+  document.querySelectorAll(".starts-run").forEach((b) => { b.disabled = busy; });
+  updateComposer();
 }
-const runSaved = (id) => startRun(`/questions/${id}/runs`, { origin: "web" });
+const runSaved = (id) => startRun(`/questions/${id}/runs`, { origin: "web", effort: $("effort").value });
 
 function ruleFromForm() {
-  if (!$("rule").open) return null;
+  if ($("rule").hidden) return null;
   return {
     type: "playlist", listener: $("rule-listener").value.trim() || null, window_days: Number($("rule-days").value),
     min_minutes: Number($("rule-min").value), max_minutes: Number($("rule-max").value), unique_by: "artist",
@@ -102,99 +104,225 @@ function ruleFromForm() {
 
 // ---------------------------------------------------------------- one run
 
+// The page shows one chat: its questions in order, each a run with its own answer and steps.
+// A turn is {run, events, page, stream}.
+
+const last = () => state.turns.at(-1);
+
 async function openRun(id) {
-  closeStream();
+  const ticket = ++state.ticket; // if another run is opened meanwhile, this one gives way
   let run;
   try { run = await api(`/runs/${id}`); } catch (error) { notice(error.message); return; }
-  state.run = run;
-  state.events = run.events;
-  state.showTrace = null;
+  if (ticket !== state.ticket) return;
+  const known = state.turns.find((t) => t.run.id === id);
+  if (known) {
+    known.run = run;
+    known.events = run.events;
+  } else if (last()?.run.id === run.follows && run.follows) {
+    last().page.querySelector(".trace").open = false;
+    state.turns.push(newTurn(run));
+    $("view").firstChild.append(last().page);
+  } else {
+    let turns = [run];
+    try {
+      const { runs } = await api(`/runs?chat_id=${run.chat_id}&limit=100`);
+      turns = await Promise.all(runs.reverse().map((r) => (r.id === id ? run : api(`/runs/${r.id}`))));
+    } catch (error) { notice(error.message); }
+    if (ticket !== state.ticket) return;
+    closeStreams();
+    state.turns = turns.map(newTurn);
+    $("view").replaceChildren(el("div", { class: "chat" }, state.turns.map((t) => t.page)));
+  }
   if (location.hash !== `#run=${id}`) history.pushState(null, "", `#run=${id}`);
-  render();
-  $("view").scrollTop = 0;
+  closeMenu();
+  state.turns.forEach(render);
+  const turn = state.turns.find((t) => t.run.id === id);
+  if (turn === state.turns[0]) $("view").scrollTop = 0; else turn.page.scrollIntoView({ block: "start" });
   markCurrent();
-  if (ACTIVE.has(run.status)) follow(id);
+  state.turns.filter((t) => ACTIVE.has(t.run.status) && !t.stream).forEach(follow);
 }
 
-function follow(id) {
-  const last = state.events.length ? state.events[state.events.length - 1].seq : 0;
-  const stream = new EventSource(`/api/runs/${id}/events?after=${last}`); // reconnects by itself, from the last event
-  state.stream = stream;
+const newTurn = (run) => ({ run, events: run.events, page: runPage(run), stream: null });
+
+// The service may be restarting when a run ends, so this read waits for it to come back.
+async function readRun(id) {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await api(`/runs/${id}`);
+    } catch (e) {
+      if (e.status || tries >= 30) throw e;
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  }
+}
+
+function follow(turn) {
+  const { id } = turn.run;
+  const stream = new EventSource(`/api/runs/${id}/events?after=${turn.events.at(-1)?.seq ?? 0}`); // reconnects by itself, from the last event
+  turn.stream = stream;
   const take = (message) => {
     const event = JSON.parse(message.data);
-    if (state.events.some((e) => e.seq === event.seq)) return;
-    state.events.push(event);
-    if (event.type === "clarification_requested") state.run.clarification = event.payload;
-    if (event.payload.status && STATUS[event.payload.status]) state.run.status = event.payload.status;
-    render();
+    if (turn.events.some((e) => e.seq === event.seq)) return;
+    turn.events.push(event);
+    if (event.type === "clarification_requested") turn.run.clarification = event.payload;
+    if (event.payload.status && STATUS[event.payload.status]) turn.run.status = event.payload.status;
+    render(turn);
   };
   TRACE_TYPES.forEach((type) => stream.addEventListener(type, take));
   stream.addEventListener("error", (e) => { if (e.data) take(e); }); // without data it is a dropped connection
   stream.addEventListener("end", async () => {
-    closeStream();
-    const run = await api(`/runs/${id}`);
-    if (state.run?.id !== id) return;
-    state.run = run;
-    state.events = run.events;
-    render();
+    stream.close();
+    turn.stream = null;
+    const run = await readRun(id);
+    if (!state.turns.includes(turn)) return;
+    turn.run = run;
+    turn.events = run.events;
+    render(turn);
     refreshLists();
   });
 }
 
-function closeStream() {
-  state.stream?.close();
-  state.stream = null;
+function closeStreams() {
+  state.turns.forEach((t) => { t.stream?.close(); t.stream = null; });
 }
 
-function render() {
-  const { run } = state;
-  if (!run) return;
+// The box continues the open chat. It waits while the last question there is unfinished.
+function updateComposer() {
+  const run = last()?.run;
+  const asking = run?.status === "needs_clarification";
+  const waiting = Boolean(run) && (asking || ACTIVE.has(run.status));
+  const full = state.turns.length >= state.maxQuestions;
+  $("ask").disabled = state.busy || waiting || full;
+  $("question").disabled = full && !waiting;
+  $("question").placeholder = full && !waiting ? `This chat has reached ${state.maxQuestions} questions. Start a new chat to ask more.` : !run ? "Ask about your data" : asking ? "Answer the question above first"
+    : waiting ? "You can ask a follow-up when this is done" : state.turns.length === state.maxQuestions - 1 ? "Ask a follow-up (the last one in this chat)" : "Ask a follow-up";
+  $("dataset").disabled = Boolean(run);
+  $("dataset").title = run ? "A chat stays on one dataset. Start a new chat to change it." : "";
+  if (run) $("dataset").value = run.dataset;
+}
+
+// The page of a run is a fixed set of parts. render() refills only those that changed.
+function runPage(run) {
+  const part = (name, tag = "div") => el(tag, { class: `enter part-${name}` });
+  return el("article", { class: "run" },
+    el("header", {}, el("p", { class: "question" }, run.question), el("div", { class: "meta" })),
+    part("save"), part("live"), part("ask"), part("failure"), part("headline"), part("check"), part("picks"), part("table"), part("notes"), part("changes"),
+    el("details", { class: "trace" }, el("summary"), el("ol")));
+}
+
+function render(turn) {
+  const { run, page, events } = turn;
+  const part = (name) => page.querySelector(`.part-${name}`);
+  const active = ACTIVE.has(run.status);
+  const { answer, rule_check: check } = run;
+  fill(page.querySelector(".meta"), [run.status, run.finished_at, run.saved_question_id], () => meta(run, active));
+  fill(part("live"), [active, active && activity(events)], () => active && [
+    el("div", { class: "live" }, el("span", { class: "bars", ariaHidden: "true" }, [0, 1, 2, 3].map(() => el("i"))),
+      el("span", { role: "status" }, activity(events)), el("span", { class: "secs" }))]);
+  fill(part("ask"), run.status === "needs_clarification" ? run.clarification : null,
+    () => run.status === "needs_clarification" && run.clarification && clarificationBox(run));
+  fill(part("failure"), run.failure, () => run.failure && el("div", { class: "box bad" }, run.failure.message));
+  fill(part("headline"), answer?.headline, () => answer && el("p", { class: "headline" }, answer.headline));
+  fill(part("check"), [check, Boolean(answer)], () => (check ? ruleLine(check) : unchecked(run)));
+  fill(part("picks"), answer?.selections, () => answer?.selections?.length && picks(answer.selections));
+  fill(part("table"), answer?.table, () => answer?.table?.rows?.length && el("div", {}, dataTable(answer.table, true), sourceLine(answer.table)));
+  fill(part("notes"), answer?.notes, () => answer?.notes && el("p", { class: "soft" }, answer.notes));
+  if (answer && run.saved_question_id) showChanges(turn);
+  renderTrace(page.querySelector(".trace"), run, events, active);
+  tick();
+  updateComposer();
+}
+
+function meta(run, active) {
   const saved = run.saved_question_id;
-  const answer = run.answer;
-  $("view").replaceChildren(el("article", { class: "run" },
-    el("div", { class: "asked" }, run.question),
-    el("div", { class: "run-bar" }, pill(run.status),
-      el("span", {}, `${when(run.created_at)}, from ${{ cli: "the command line", web: "this page", api: "the API" }[run.origin]}`),
-      saved && el("span", {}, `Saved question ${saved}`),
-      el("span", { class: "actions" },
-        saved ? el("button", { type: "button", class: "starts-run", disabled: ACTIVE.has(run.status), onclick: () => runSaved(saved) }, "Run again")
-          : el("button", { type: "button", onclick: (e) => saveQuestion(e.target, run) }, "Save question"))),
-    answer && el("p", { class: "headline" }, answer.headline),
-    run.failure && el("div", { class: "box bad" }, run.failure.message),
-    run.status === "needs_clarification" && run.clarification && clarificationBox(run),
-    run.rule_check && ruleBox(run.rule_check),
-    answer?.selections?.length ? selectionsTable(answer.selections) : null,
-    answer?.table && dataTable(answer.table),
-    answer?.notes && el("p", {}, answer.notes),
-    el("div", { id: "changes" }),
-    trace(run)));
-  if (saved && answer) showChanges(run);
+  const [label, tone] = STATUS[run.status];
+  return [
+    !active && el("span", { class: tone === "bad" ? "err" : "" }, label),
+    el("span", {}, when(run.created_at) + { cli: ", from the command line", web: "", api: ", from the API" }[run.origin]),
+    run.finished_at && run.started_at && el("span", {}, `${show(Math.round(seconds(run.started_at, run.finished_at)))} s`),
+    run.model === "demo" ? el("span", {}, "Demo, no model used") : run.effort && el("span", {}, `${run.effort[0].toUpperCase()}${run.effort.slice(1)} thinking`),
+    saved && el("span", {}, `Saved question ${saved}`),
+    !active && (!run.follows || run.answer) && el("span", { class: "actions" }, saved
+      ? el("button", { type: "button", class: "starts-run", onclick: () => runSaved(saved) }, "Run again")
+      : el("button", { type: "button", onclick: (e) => chooseSave(e.target, run) }, "Save question"))];
 }
 
-function selectionsTable(selections) {
-  const keys = [...new Set(selections.flatMap((s) => Object.keys(s.values || {})))];
-  return dataTable({
-    columns: [{ label: "Pick" }, { label: "Why" }, ...keys.map((k) => ({ label: k.replaceAll("_", " ") }))],
-    rows: selections.map((s) => [s.label || s.id, s.reason, ...keys.map((k) => s.values?.[k])]),
-  });
-}
-
-function dataTable({ columns, rows }) {
-  const numeric = columns.map((_, i) => rows.length > 0 && rows.every((r) => isNumber(r[i]) || r[i] === null || r[i] === undefined));
-  return el("div", { class: "scroll" }, el("table", {},
-    el("thead", {}, el("tr", {}, columns.map((c, i) => el("th", { class: numeric[i] ? "num" : "", scope: "col" }, c.label + (c.unit ? ` (${c.unit})` : ""))))),
-    el("tbody", {}, rows.map((r) => el("tr", {}, columns.map((_, i) => el("td", { class: numeric[i] ? "num" : "" }, show(r[i]))))))));
-}
-
-function ruleBox(check) {
-  if (!check.passed) {
-    return el("div", { class: "box bad" }, el("strong", {}, "Rule check failed"), el("ul", {}, check.violations.map((v) => el("li", {}, v))));
+function activity(events) {
+  // One plain line saying what is happening right now.
+  const e = events.findLast((x) => ["waiting_for_model", "model_call_started", "model_retry", "tool_call_started", "rule_check"].includes(x.type));
+  switch (e?.type) {
+    case "waiting_for_model": return "Waiting for a model slot";
+    case "model_call_started": return e.payload.step === 1 ? "Reading your question" : "Thinking about the results";
+    case "model_retry": return "The model is busy, trying again";
+    case "tool_call_started": return e.payload.tool === "run_query" ? "Querying the data" : "Looking at the tables";
+    case "rule_check": return e.payload.passed ? "Finishing" : "Fixing the answer to fit the rule";
+    default: return "Starting";
   }
-  const { total_ms: total, sources = {}, duration_unit: unit } = check.data;
-  const length = total ? ` Total length ${Math.floor(total / 60000)}:${String(Math.floor(total / 1000) % 60).padStart(2, "0")}.` : "";
-  const trust = sources.duration_unit ? ` Durations read as ${unit}, according to ${sources.duration_unit}.` : "";
-  const artist = check.data.artist_field ? ` Artists compared by ${check.data.artist_field}.` : "";
-  return el("div", { class: "box ok" }, el("strong", {}, "Rule check passed."), ` Recomputed from the database, not taken from the model.${length}${trust}${artist}`);
+}
+
+function tick() {
+  for (const { run, page } of state.turns) {
+    const node = page.querySelector(".live .secs");
+    if (node) node.textContent = `${Math.max(0, Math.round((Date.now() - new Date(run.created_at)) / 1000))} s`;
+  }
+}
+setInterval(tick, 1000);
+
+function picks(selections) {
+  const keys = [...new Set(selections.flatMap((s) => Object.keys(s.values || {})))];
+  const main = keys.find((k) => selections.every((s) => withUnit(k, s.values?.[k]) && isNumber(s.values[k])));
+  return [
+    el("ol", { class: "picks" }, selections.map((s, i) => el("li", { style: `animation-delay:${Math.min(i * 35, 400)}ms` },
+      el("span", { class: "n" }, String(i + 1)),
+      el("span", {}, el("div", { class: "label" }, s.label || s.id), el("div", { class: "why" }, s.reason)),
+      main && el("span", { class: "value" }, withUnit(main, s.values[main]))))),
+    keys.length > 1 && el("details", { class: "more" }, el("summary", {}, "All values"), dataTable({
+      columns: [{ label: "Pick" }, ...keys.map((k) => ({ label: k.replaceAll("_", " ") }))],
+      rows: selections.map((s) => [s.label || s.id, ...keys.map((k) => s.values?.[k])]) }))];
+}
+
+function dataTable({ columns, rows }, bars = false) {
+  const value = (v) => Number(String(v).replaceAll(",", ""));
+  const numeric = columns.map((_, i) => rows.length > 0 && rows.every((r) => isNumber(r[i]) || r[i] === null || r[i] === undefined));
+  // Bars go on the column the answer is ranked by: the first one that runs from high to low.
+  const ranked = bars && rows.length > 2 ? columns.findIndex((_, i) => numeric[i] && value(rows[0][i]) > value(rows.at(-1)[i])
+    && rows.every((r, n) => value(r[i]) >= 0 && (!n || value(r[i]) <= value(rows[n - 1][i])))) : -1;
+  // One format per column, so the digits line up. Years and ids get no thousands separator.
+  const decimals = columns.map((_, i) => Math.min(2, Math.max(0, ...rows.map((r) => (String(r[i] ?? "").split(".")[1] || "").length))));
+  const text = (v, i) => (!numeric[i] || v === null || v === undefined ? show(v) : value(v).toLocaleString(undefined, {
+    minimumFractionDigits: decimals[i], maximumFractionDigits: decimals[i], useGrouping: !/\b(year|id)\b/i.test(columns[i].label) }));
+  const cell = (r, i) => el("td", { class: numeric[i] ? "num" : "" }, text(r[i], i),
+    i === ranked && el("span", { class: "bar", style: `width:${(100 * value(r[i])) / value(rows[0][i])}%` }));
+  return el("div", { class: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, columns.map((c, i) => el("th", { class: numeric[i] ? "num" : "", scope: "col" },
+      c.label + (c.unit && !c.label.toLowerCase().includes(c.unit.toLowerCase()) ? ` (${c.unit})` : ""))))),
+    el("tbody", {}, rows.map((r) => el("tr", {}, columns.map((_, i) => cell(r, i)))))));
+}
+
+// Where each column really comes from, so a misleading label can be spotted.
+function sourceLine({ columns }) {
+  const known = columns.filter((c) => c.sources?.length);
+  return known.length ? el("details", { class: "more" }, el("summary", {}, "Where these columns come from"),
+    el("ul", {}, known.map((c) => el("li", {}, `${c.label}: ${c.sources.join(", ")}`)))) : null;
+}
+
+// A follow-up may change the limits, so the earlier rule isn't applied to it. Say so.
+function unchecked(run) {
+  const ruled = state.turns.some((t) => t.run.rule && t.run.created_at < run.created_at);
+  return run.follows && run.answer?.selections?.length && ruled
+    ? el("p", { class: "soft" }, "Not checked against the playlist rule. To check a follow-up, turn on Playlist rule before asking.") : null;
+}
+
+function ruleLine(check) {
+  if (!check.passed) {
+    return el("div", { class: "box bad" }, el("strong", {}, "This answer breaks the rule"), el("ul", {}, check.violations.map((v) => el("li", {}, v))));
+  }
+  const { total_ms: total, sources = {}, duration_unit: unit, artist_field: artist } = check.data;
+  const length = total ? `, ${Math.floor(total / 60000)}:${String(Math.floor(total / 1000) % 60).padStart(2, "0")} in total` : "";
+  return el("details", { class: "check ok" }, el("summary", {}, `Rule checked${length}`),
+    el("p", { class: "soft" }, "Recomputed from the database, not taken from the model."
+      + (sources.duration_unit ? ` Durations are read as ${unit}, according to ${sources.duration_unit}.` : "")
+      + (artist ? ` Artists are compared by ${artist}.` : "")));
 }
 
 function clarificationBox(run) {
@@ -206,81 +334,54 @@ function clarificationBox(run) {
     } catch (error) { notice(error.message); }
   };
   const other = el("input", { type: "text", placeholder: "Something else", maxLength: 200, required: true, ariaLabel: "Your own answer" });
-  return el("div", { class: "box warn" }, el("strong", {}, question), why && el("p", {}, why),
-    el("div", { class: "answers" }, options.map((o) => el("button", { type: "button", onclick: () => answer(o) }, o)),
+  return el("div", { class: "box ask" }, el("h3", {}, question), why && el("p", { class: "soft" }, why),
+    el("div", { class: "choices" }, options.map((o) => el("button", { type: "button", onclick: () => answer(o) }, o)),
       el("form", { onsubmit: (e) => { e.preventDefault(); answer(other.value); } }, other, el("button", { type: "submit" }, "Answer"))),
-    el("p", { class: "hint" }, "Your answer is remembered for this dataset."));
+    el("p", { class: "soft" }, "You'll only be asked once for this dataset."));
 }
 
-async function showChanges(run) {
+async function showChanges({ run, page }) {
   // What differs from the previous answer to the same saved question.
-  if (!run.answer.selections?.length) return;
   const { runs } = await api(`/runs?question_id=${run.saved_question_id}`);
-  const before = runs.find((r) => r.created_at < run.created_at && r.answer?.selections?.length);
-  const slot = $("changes");
-  if (!before || !slot || state.run?.id !== run.id) return;
-  const ids = (r) => new Set(r.answer.selections.map((s) => String(s.id)));
-  const [now, then] = [ids(run), ids(before)];
-  const names = (list) => list.map((s) => s.label || s.id).join(", ") || "none";
-  slot.replaceChildren(el("div", { class: "box plain" },
-    el("strong", {}, `Compared with the run on ${when(before.created_at)}`),
-    el("ul", {},
-      el("li", {}, `New: ${names(run.answer.selections.filter((s) => !then.has(String(s.id))))}`),
-      el("li", {}, `Gone: ${names(before.answer.selections.filter((s) => !now.has(String(s.id))))}`)),
-    el("button", { type: "button", class: "link", onclick: () => openRun(before.id) }, "Open that run")));
+  const before = runs.find((r) => r.created_at < run.created_at && changes(run.answer, r.answer));
+  if (!before) return;
+  const { added, gone, changed } = changes(run.answer, before.answer);
+  const line = (label, list) => el("p", {}, el("strong", {}, `${label}: `), list.join(", ") || "none");
+  fill(page.querySelector(".part-changes"), before.id, () => el("details", { class: "more" },
+    el("summary", {}, `Compared with ${when(before.created_at)}`),
+    el("div", { class: "box plain", style: "margin-top:.6rem" },
+      line("New", added), line("Gone", gone), changed.length > 0 && line("Changed", changed),
+      el("p", {}, el("button", { type: "button", class: "link", onclick: () => openRun(before.id) }, "Open that run")))));
 }
 
 // ---------------------------------------------------------------- the trace
 
-function trace(run) {
-  const active = ACTIVE.has(run.status);
-  const items = [];
-  const open = []; // tool calls still waiting for their result
-  for (const e of state.events) {
-    const p = e.payload;
-    if (e.type === "tool_call_started") {
-      const body = el("div", {}, el("span", { class: "name" }, p.tool), " ");
-      const args = p.arguments || {};
-      body.append(el("span", { class: "pill" }, active ? "Running" : "Stopped"),
-        el("pre", {}, args.sql || Object.entries(args).map(([k, v]) => `${k}: ${show(v)}`).join("\n") || "(no inputs)"));
-      open.push({ tool: p.tool, body });
-      items.push([e, body]);
-    } else if (e.type === "tool_call_finished") {
-      const i = open.findIndex((o) => o.tool === p.tool);
-      if (i < 0) continue;
-      const [{ body }] = open.splice(i, 1);
-      body.querySelector(".pill").replaceWith(el("span", { class: `pill ${p.ok ? "ok" : "bad"}` }, p.ok ? "Done" : "Error"));
-      body.append(el("div", { class: p.ok ? "" : "err" }, p.ok ? p.summary : p.error));
-    } else {
-      const text = traceText(e);
-      if (text) items.push([e, el("div", { class: e.type === "error" || (e.type === "rule_check" && !p.passed) ? "err" : "" }, text)]);
-    }
-  }
+function renderTrace(node, run, events, active) {
   const { prompt = 0, completion = 0 } = run.tokens || {};
-  return el("details", { class: "trace", open: state.showTrace ?? (active || !run.answer), ontoggle: (e) => {
-    if (e.target.isConnected) state.showTrace = e.target.open;
-  } },
-  el("summary", {}, `Steps: ${state.events.filter((e) => e.type === "tool_call_started").length} tool calls`
-    + (active ? "" : `, ${run.model_calls} model calls, ${(prompt + completion).toLocaleString()} tokens`)),
-  el("ol", {}, items.map(([e, body]) => el("li", {}, el("time", { dateTime: e.created_at }, clock(e.created_at)), body))));
-}
-
-function traceText({ type, payload: p }) {
-  switch (type) {
-    case "status": return (STATUS[p.status]?.[0] || p.status) + (p.reason ? `: ${p.reason}` : "");
-    case "waiting_for_model": return `Waiting: all ${p.limit} model slots are in use`;
-    case "model_call_started": return `Asking the model (step ${p.step})`;
-    case "model_retry": return `The model call failed (${p.error}). Trying again in ${p.wait_seconds} s`;
-    case "model_note": return `Model: ${p.text}`;
-    case "clarification_requested": return `Asked you: ${p.question}`;
-    case "clarification_answered": return `You answered: ${p.meaning}`;
-    case "rule_check": return p.passed ? "Rule check passed" : `Rule check failed: ${p.violations.join("; ")}`;
-    case "error": return [p.message, p.detail].filter(Boolean).join(" Detail: ");
-    default: return null;
+  const tools = events.filter((e) => e.type === "tool_call_started").length;
+  const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+  fill(node.querySelector("summary"), [active, tools, run.model_calls, completion], () => document.createTextNode(active ? `Steps so far: ${plural(tools, "tool call")}`
+    : `Steps: ${plural(tools, "tool call")}, ${run.model === "demo" ? plural(run.model_calls, "scripted reply").replace("replys", "replies") : `${plural(run.model_calls, "model call")}, ${(prompt + completion).toLocaleString()} tokens`}`));
+  const list = node.querySelector("ol");
+  const start = events[0]?.created_at;
+  for (const item of traceItems(events, active)) {
+    let row = list.querySelector(`[data-seq="${item.seq}"]`);
+    if (!row) {
+      row = el("li", {}, el("time", { dateTime: item.at, title: when(item.at) }, `${seconds(start, item.at).toFixed(1)} s`), el("div"));
+      row.dataset.seq = item.seq;
+      list.append(row);
+    }
+    fill(row.lastChild, item, () => (item.tool
+      ? [el("details", { open: row.querySelector("details")?.open ?? false },
+        el("summary", {}, `${item.tool} `, el("span", { class: item.ok ? "state" : "err" }, item.state)), el("pre", {}, item.input)),
+      item.error && el("div", { class: "err" }, item.error)]
+      : el("div", { class: item.ok ? "" : "err" }, item.text)));
   }
 }
 
 // ---------------------------------------------------------------- lists
+
+const dot = (status) => el("span", { class: `dot ${ACTIVE.has(status) ? "live" : STATUS[status][1]}`, title: STATUS[status][0] }, el("span", { class: "sr" }, STATUS[status][0]));
 
 async function refreshLists() {
   try {
@@ -288,31 +389,53 @@ async function refreshLists() {
     state.questions = questions;
     state.runs = runs;
   } catch { return; } // the next refresh will catch up
-  $("questions").replaceChildren(...state.questions.map((q) => el("li", {},
-    el("button", { type: "button", class: "open", title: q.text, disabled: !q.last_run, onclick: () => openRun(q.last_run.id) }, el("span", { class: "text" }, q.text)),
-    el("div", { class: "row" }, el("span", { class: "meta" }, `No. ${q.id}, ${q.dataset}, ${q.runs} ${q.runs === 1 ? "run" : "runs"}`),
-      el("button", { type: "button", class: "starts-run", onclick: () => runSaved(q.id) }, "Run")))));
-  $("history").replaceChildren(...(state.runs.length ? state.runs.map((r) => {
-    const item = el("li", {}, el("button", { type: "button", class: "open", onclick: () => openRun(r.id) },
-      el("span", { class: "text" }, r.answer?.headline || r.question),
-      el("span", { class: "meta" }, pill(r.status), `${when(r.created_at)}${r.origin === "cli" ? ", command line" : ""}`)));
-    item.dataset.id = r.id;
-    return item;
-  }) : [el("li", { class: "hint" }, "Your runs will appear here.")]));
+  fill($("questions"), state.questions, () => state.questions.map((q) => el("li", {},
+    el("button", { type: "button", class: "open", title: `Question ${q.id}: ${q.text}`, onclick: () => (q.last_run ? openRun(q.last_run.id) : runSaved(q.id)) },
+      el("span", { class: "time" }, String(q.id)), el("span", { class: "name" }, title(q.text))),
+    el("button", { type: "button", class: "run-saved starts-run", ariaLabel: `Run saved question ${q.id}`, onclick: () => runSaved(q.id) }, "Run"))));
+  fill($("history"), [new Date().toDateString(), state.runs.map((r) => [r.id, r.status])], () => {
+    if (!state.runs.length) return el("li", { class: "none" }, "Your runs will appear here.");
+    const chats = Object.values(Object.groupBy(state.runs, (r) => r.chat_id)); // newest first, and so is each chat
+    let last = "";
+    return chats.flatMap((chat) => {
+      const [r, first] = [chat[0], chat.at(-1)];
+      const heading = day(r.created_at) !== last && el("li", { class: "day" }, (last = day(r.created_at)));
+      const item = el("li", {}, el("button", { type: "button", class: "open", title: first.question, onclick: () => openRun(r.id) },
+        dot(r.status), el("span", { class: "name" }, title(first.question)),
+        chat.length > 1 && el("span", { class: "count", title: `${chat.length} questions` }, String(chat.length)), el("span", { class: "time" }, (r.origin === "cli" ? "CLI " : "") + hour(r.created_at))));
+      item.dataset.id = r.chat_id;
+      return [heading, item];
+    });
+  });
   markCurrent();
 }
 
 function markCurrent() {
-  document.querySelectorAll("#history li").forEach((li) => li.classList.toggle("current", li.dataset.id === state.run?.id));
+  document.querySelectorAll("#history li").forEach((li) => li.classList.toggle("current", Boolean(li.dataset.id) && li.dataset.id === state.turns[0]?.run.chat_id));
 }
 
-async function saveQuestion(button, run) {
+function chooseSave(button, run) {
+  const { text, edit, hint } = questionToSave(run);
+  if (!edit) { saveQuestion(button, run, text); return; }
+  const box = button.closest(".run").querySelector(".part-save");
+  if (box.firstChild) { box.replaceChildren(); return; } // a second click closes it
+  const input = el("textarea", { rows: 3, maxLength: 2000, required: true, value: text, ariaLabel: "Question to save" });
+  box.replaceChildren(el("form", { class: "box plain save", onsubmit: async (e) => {
+    e.preventDefault();
+    if (input.value.trim() && await saveQuestion(button, run, input.value.trim())) box.replaceChildren();
+  } }, el("p", { class: "soft" }, hint), input, el("div", { class: "choices" }, el("button", { type: "submit" }, "Save"),
+    el("button", { type: "button", onclick: () => box.replaceChildren() }, "Cancel"))));
+  input.focus();
+}
+
+async function saveQuestion(button, run, text) {
   button.disabled = true;
   try {
-    const q = await api("/questions", { method: "POST", body: { text: run.question, dataset: run.dataset, rule: run.rule } });
+    const q = await api("/questions", { method: "POST", body: { text, dataset: run.dataset, rule: run.rule } });
     button.replaceWith(el("span", {}, `Saved as question ${q.id} `, el("button", { type: "button", class: "starts-run", onclick: () => runSaved(q.id) }, "Run it")));
     refreshLists();
-  } catch (error) { button.disabled = false; notice(error.message); }
+    return true;
+  } catch (error) { button.disabled = false; notice(error.message); return false; }
 }
 
 // ---------------------------------------------------------------- datasets and start-up
@@ -322,26 +445,39 @@ async function loadDatasets() {
   const chosen = $("dataset").value || localStorage.getItem("dataset");
   $("dataset").replaceChildren(...datasets.map((d) => el("option", { value: d.name }, d.title)));
   if (datasets.some((d) => d.name === chosen)) $("dataset").value = chosen;
+  updateComposer();
   if (warning) notice(warning);
 }
 
+function closeMenu() {
+  $("rail").classList.remove("open");
+  $("menu").ariaExpanded = "false";
+}
+
 function leaveRun() {
-  closeStream();
-  state.run = null;
+  closeStreams();
+  closeMenu();
+  state.ticket += 1;
+  state.turns = [];
+  updateComposer();
   if (location.hash) history.pushState(null, "", location.pathname);
   markCurrent();
 }
 
+const rowCount = (t) => (t.row_count === null ? "" : `, ${t.row_count_exact === false ? "about " : ""}${t.row_count.toLocaleString()} rows`);
+
 async function showDataset() {
   leaveRun();
-  $("view").replaceChildren(el("p", { class: "hint" }, "Reading the dataset…"));
   let d;
-  try { d = await api(`/datasets/${encodeURIComponent($("dataset").value)}`); } catch (error) { $("view").replaceChildren(el("p", {}, error.message)); return; }
-  $("view").replaceChildren(el("article", { class: "run" },
-    el("p", { class: "headline" }, `${d.name}: ${d.tables.length} tables`),
+  try { d = await api(`/datasets/${encodeURIComponent($("dataset").value)}`); } catch (error) { notice(error.message); return; }
+  const name = $("dataset").selectedOptions[0]?.textContent || d.name;
+  $("view").replaceChildren(el("article", { class: "run enter" },
+    el("p", { class: "headline" }, name),
     d.unclear_fields.length ? el("div", { class: "box plain" }, el("strong", {}, "Fields whose meaning the database doesn't state"),
-      el("ul", {}, d.unclear_fields.map((f) => el("li", {}, `${f.field.replace("|", " or ")}: `, f.meaning ? el("span", {}, `you said ${f.meaning} `, el("button", { type: "button", class: "link", onclick: () => forget(d.name, f.field) }, "Ask me again")) : "you'll be asked when a question needs it")))) : null,
-    d.tables.map((t, i) => el("details", { open: i < 4 }, el("summary", {}, `${t.table}, ${t.row_count.toLocaleString()} rows`),
+      el("ul", {}, d.unclear_fields.map((f) => el("li", {}, `${f.field.replace("|", " or ")}: `, f.meaning
+        ? el("span", {}, `you said ${f.meaning} `, el("button", { type: "button", class: "link", onclick: () => forget(d.name, f.field) }, "Ask me again"))
+        : "you'll be asked when a question needs it")))) : null,
+    d.tables.map((t, i) => el("details", { class: "more", open: i < 1 }, el("summary", {}, `${t.table}${rowCount(t)}`),
       dataTable({ columns: [{ label: "Field" }, { label: "Type" }, { label: "Examples" }], rows: t.columns.map((c) => [c.name, c.type, c.samples.slice(0, 3).map(show).join(", ")]) })))));
 }
 
@@ -352,11 +488,14 @@ async function forget(dataset, field) {
   } catch (error) { notice(error.message); }
 }
 
-function welcome() {
+async function welcome() {
   leaveRun();
-  $("view").replaceChildren(el("div", { class: "welcome" }, el("h2", {}, "What do you want to know?"),
-    el("p", {}, "Ask about the selected dataset, or run a saved question. Every answer is kept, so you can run a question again later and compare.")));
+  const page = el("div", { class: "welcome enter" }, el("h2", {}, "What do you want to know?"), el("ul"));
+  $("view").replaceChildren(page);
   $("question").focus();
+  if (!state.questions.length) await refreshLists();
+  page.querySelector("ul").replaceChildren(...state.questions.slice(0, 4).map((q) => el("li", {},
+    el("button", { type: "button", class: "starts-run", title: q.text, onclick: () => runSaved(q.id) }, title(q.text)))));
 }
 
 function route() {
@@ -367,23 +506,36 @@ function route() {
 $("composer").addEventListener("submit", async (e) => {
   e.preventDefault();
   const question = $("question").value.trim();
-  if (question && await startRun("/runs", { question, dataset: $("dataset").value, rule: ruleFromForm(), origin: "web" })) $("question").value = "";
+  const follows = last()?.run.id;
+  if (question && await startRun("/runs", { question, dataset: $("dataset").value, rule: ruleFromForm(), origin: "web", effort: $("effort").value, ...(follows && { follows }) })) $("question").value = "";
 });
 $("question").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("ask").disabled) $("composer").requestSubmit(); }
 });
 $("dataset").addEventListener("change", () => localStorage.setItem("dataset", $("dataset").value));
+$("effort").addEventListener("change", () => localStorage.setItem("effort", $("effort").value));
 $("new").addEventListener("click", welcome);
 $("about-dataset").addEventListener("click", showDataset);
+$("rule-toggle").addEventListener("click", () => {
+  $("rule").hidden = !$("rule").hidden;
+  $("rule-toggle").ariaExpanded = String(!$("rule").hidden);
+});
+$("menu").addEventListener("click", () => { $("menu").ariaExpanded = String($("rail").classList.toggle("open")); });
 window.addEventListener("popstate", route);
 setInterval(refreshLists, 5000); // so runs started from the command line show up
 
 async function start() {
+  $("effort").value = localStorage.getItem("effort") || "low";
   route();
   refreshLists();
   try {
     await loadDatasets();
     const status = await api("/status");
+    if (!localStorage.getItem("effort") && ["low", "high", "max"].includes(status.model.reasoning_effort)) $("effort").value = status.model.reasoning_effort;
+    state.maxQuestions = status.limits.max_chat_questions;
+    updateComposer();
+    $("demo").hidden = !status.model.demo;
+    $("effort").hidden = status.model.demo;
     if (status.hint) notice(status.hint);
   } catch { notice("The backend can't be reached. Check that it is running, then reload."); }
   const pending = localStorage.getItem("pending");

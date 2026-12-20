@@ -31,6 +31,9 @@ Phase 2 laptop check):
     no_tool_call    plain text. A run only ends through submit_answer.
     invalid_answer  submit_answer that breaks contracts/answer-schema.md.
 
+An answer with a column or figure that is in no query result goes back to the model too, up to
+GROUNDING_REPAIRS times (grounding.py). If it still isn't backed, the run fails: it is never shown.
+
 An answer that breaks the rule goes back to the model with the violations, up to
 rule_repairs times. If it never passes, the last one is returned as succeeded_rule_failed.
 
@@ -44,9 +47,11 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from app.agent import grounding
 from app.agent.model import ModelError, ModelReply
 
 LOCAL_TOOLS = {"submit_answer", "ask_user_clarification"}
+GROUNDING_REPAIRS = 3  # how often an answer with unbacked columns or figures is sent back
 KINDS = ("recommendation", "comparison", "other")
 
 NUDGES = {
@@ -102,6 +107,10 @@ def answer_problems(args: Any, *, has_rule: bool) -> list[str]:
     return problems
 
 
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value.strip()) <= 2000
+
+
 def resume_messages(messages: list[dict[str, Any]], tool_call_id: str, meaning: str) -> list[dict[str, Any]]:
     """The stored conversation, continued with the user's answer to a clarification.
 
@@ -120,8 +129,10 @@ def resume_messages(messages: list[dict[str, Any]], tool_call_id: str, meaning: 
 
 
 def _summary(result: Any) -> str:
+    if isinstance(result, dict) and result.get("row_count_exact") is False:  # a large table or slow view
+        return f"about {result['row_count']:,} rows" if result["row_count"] else "row count not known"
     if isinstance(result, dict) and "row_count" in result:
-        return f"{result['row_count']} rows" + (" (truncated)" if result.get("truncated") else "")
+        return f"{result['row_count']} row{'' if result['row_count'] == 1 else 's'}" + (" (truncated)" if result.get("truncated") else "")
     if isinstance(result, list):
         return f"{len(result)} items"
     text = json.dumps(result, default=str)
@@ -148,14 +159,17 @@ async def run_loop(*, question: str, system_prompt: str, dataset: str, rule: dic
                    max_steps: int = 16, resend_reasoning: bool = True,
                    max_tool_calls_per_reply: int = 8, rule_repairs: int = 0,
                    clarify: Callable[[dict[str, Any]], tuple[str | None, dict[str, Any]]] | None = None,
+                   unit_unknown: Callable[[str], bool] | None = None,
                    history: list[dict[str, Any]] | None = None, steps_done: int = 0) -> LoopResult:
     """rule_repairs   how often an answer that breaks the rule is sent back with the violations
     clarify        (known meaning or None, question to show) for an ask_user_clarification call
+    unit_unknown   does nothing state the unit of this table.column?
     history, steps_done   continue a run that paused for a clarification"""
     messages: list[dict[str, Any]] = list(history) if history else [
         {"role": "system", "content": system_prompt}, {"role": "user", "content": question}]
     rule_broken: LoopResult | None = None  # the latest answer that failed the rule check
     mcp_tools = {s["function"]["name"] for s in tool_schemas} - LOCAL_TOOLS
+    unbacked = 0  # answers refused because something in them is in no query result
     corrected: set[str] = set()  # broken-reply kinds that already got their one correction
     all_failed: list[bool] = []  # per step: did it make tool calls, all of which failed?
     last_error = ""
@@ -229,6 +243,20 @@ async def run_loop(*, question: str, system_prompt: str, dataset: str, rule: dic
                     if not await broken("invalid_answer", text, step):
                         return failed("no_valid_answer", f"invalid submit_answer twice: {text}", step)
                     continue
+                problems = grounding.answer_problems(args, messages, rule, unit_unknown)
+                if problems:
+                    unbacked += 1
+                    text = "; ".join(problems[:grounding.MAX_PROBLEMS])
+                    again = unbacked <= GROUNDING_REPAIRS and step < max_steps
+                    await emit("error", {"step": step, "kind": "unbacked_answer", "detail": text, "retrying": again})
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content":
+                                     f"The answer was not accepted, because it must match your query results: {text}. "
+                                     "Query what is missing or leave it out, then call submit_answer again."})
+                    if not again:
+                        return failed("unbacked_answer", text, step)
+                    continue
+                if not _is_text(args.get("standalone_question")):  # optional: never a reason to refuse an answer
+                    args.pop("standalone_question", None)
                 result = await _finish(args, rule=rule, dataset=dataset, tools=tools, emit=emit,
                                        check_rule=check_rule, messages=messages, step=step)
                 if result.status == "succeeded" or rule_repairs < 1 or step == max_steps:

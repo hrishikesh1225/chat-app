@@ -86,3 +86,34 @@ def test_unconfirmed_fields_fail_the_check():
 def test_a_unit_in_the_columns_name_beats_the_model():
     mapping, sources, _ = trusted_mapping({**MAPPING, "duration": "length_ms", "played_at": "x"}, DatasetContext("m"))
     assert mapping["duration_unit"] == "ms" and sources["duration_unit"] == "the column's name"
+
+
+GYM = DatasetContext("gym", [{"table": "sessions", "foreign_keys": [], "columns": [
+    col("sid"), col("effort", samples=[2400]), col("rest_s"), col("note", "text"), col("load", comment="in kg")]}])
+
+
+@pytest.mark.parametrize("sql, stopped", [
+    ("SELECT sum(effort)/60.0 FROM sessions", True),
+    ("SELECT round(avg(s.effort)::numeric / 60000, 1) FROM sessions s", True),
+    ("SELECT began + effort * interval '1 second' FROM sessions", True),
+    ("SELECT 60 * sum(s.effort) FROM sessions s", True),
+    ("SELECT sum(effort) FROM sessions", False),            # no unit assumed
+    ("SELECT sum(rest_s)/60.0, sum(load)/1000 FROM sessions", False),  # the name or comment says it
+    ("SELECT count(effort)/60.0 FROM sessions", False),     # a count, not a measurement
+    ("SELECT effort / 100 FROM sessions", False),
+])
+def test_converting_a_number_with_no_stated_unit_means_asking_whatever_its_name(sql, stopped):
+    flag = GYM.touched_unanswered(sql)
+    assert (flag and flag["field"]) == ("sessions.effort" if stopped else None)
+    known = DatasetContext("gym", GYM.tables, [], {"sessions.effort": "seconds"})
+    assert known.touched_unanswered(sql) is None
+
+
+def test_which_units_need_a_known_source():
+    assert GYM.unit_unknown("sessions.effort") and not GYM.unit_unknown("sessions.rest_s")
+    assert not GYM.unit_unknown("sessions rows") and not GYM.unit_unknown("sessions.note")
+
+
+def test_an_unlisted_field_is_asked_about_by_its_full_name():
+    known, asked = GYM.clarification({"field": "effort", "question": "unit?"})
+    assert known is None and asked["field"] == "sessions.effort" and "2400" in asked["question"]

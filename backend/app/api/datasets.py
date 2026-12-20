@@ -49,7 +49,9 @@ async def _profile(name: str, request: Request, *, rebuild: bool) -> JSONRespons
         return JSONResponse({"error": "tools_unavailable", "message": ctx.redact(f"The dataset could not be read: {e}")}, 503)
     return JSONResponse(jsonable_encoder({
         "name": name, "tables": context.tables,
-        "unclear_fields": [{**f, "meaning": context.meanings.get(f["field"])} for f in context.flags],
+        "unclear_fields": [{**f, "meaning": context.meanings.get(f["field"])} for f in context.flags]
+        # answered questions about other fields, so those answers can be undone too
+        + [{"field": f, "meaning": m} for f, m in context.meanings.items() if not context.flag_for(f)],
         "clarifications": context.meanings,
     }))
 

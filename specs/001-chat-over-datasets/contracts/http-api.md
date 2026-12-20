@@ -42,7 +42,7 @@ Body: `{ "field": "tracks.length", "meaning": "milliseconds" }`.
 - `DELETE /api/datasets/{name}/clarifications?field=...` → forgets an answer, so it is asked again (D52); **404** if none is stored
 
 ## Status
-Built in Phase 2 (health): `GET /api/status` → `{ status: "ok"|"degraded", version, database: {ok, saved_questions | error}, mcp: {ok, url, tools | error}, model: {provider, id, api_key_configured}, limits: {max_model_calls, max_steps_per_run}, hint (only when no key is set) }`. Each check has a 3 s timeout; the API key itself never appears, only whether one is set.
+Built in Phase 2 (health): `GET /api/status` → `{ status: "ok"|"degraded", version, database: {ok, saved_questions | error}, mcp: {ok, url, tools | error}, model: {provider, id, demo, api_key_configured}, limits: {max_model_calls, max_steps_per_run}, hint (only when there is no key and demo mode is off) }`. Each check has a 3 s timeout; the API key itself never appears, only whether one is set.
 
 Added in Phase 3 (built): `model_gate: {limit, in_flight, waiting, peak}` and `runs: {queued, running, waiting_for_model, needs_clarification}` (counts of unfinished runs).
 
@@ -54,3 +54,11 @@ Added in Phase 3 (built): `model_gate: {limit, in_flight, waiting, peak}` and `r
   "rule": null, "answer": null, "rule_check": null, "failure": null, "clarification": null, "model_calls": 2,
   "tokens": {"prompt": 1840, "completion": 310, "cached": 512} }
 ```
+
+## Thinking level (D60)
+
+Both run-creating POSTs accept an optional `"effort": "low" | "high" | "max"`. Without it, the run uses `REASONING_EFFORT`. The run object returns the level it used as `effort` (null for runs from before this existed). It is part of the request, so the same key with another level is a **422**.
+
+## Follow-up questions (D64)
+
+`POST /api/runs` accepts an optional `"follows": "<run id>"`, the run this question continues. That run must exist (**404**), be on the same dataset (**422**) and be finished (**409**). A chat holds 7 questions, the most the model can see; after that the answer is **409** `chat_full`. It is part of the request, so a retry must send the same value. Run objects return `follows` (null if none) and `chat_id` (the first run of the chat). `GET /api/runs?chat_id=<id>` lists one chat.

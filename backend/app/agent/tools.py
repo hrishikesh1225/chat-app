@@ -70,14 +70,16 @@ SUBMIT_ANSWER = {
         "parameters": {
             "type": "object",
             "properties": {
-                "headline": {"type": "string", "description": "the answer in one or two sentences, stated first"},
+                "headline": {"type": "string", "description": "the answer, stated first, in at most 25 words. Give a length of time in minutes only, never in ms"},
                 "kind": {"type": "string", "enum": ["recommendation", "comparison", "other"]},
                 "table": {
                     "type": "object", "description": "required when kind is comparison",
                     "properties": {
                         "columns": {"type": "array", "items": {
-                            "type": "object", "properties": {"label": {"type": "string"}, "unit": {"type": "string"}},
-                            "required": ["label"]}},
+                            "type": "object", "properties": {
+                                "label": {"type": "string"}, "unit": {"type": "string"},
+                                "column": {"type": "string", "description": "the query result column these values come from"}},
+                            "required": ["label", "column"]}},
                         "rows": {"type": "array", "items": {"type": "array"}},
                     },
                     "required": ["columns", "rows"],
@@ -87,10 +89,11 @@ SUBMIT_ANSWER = {
                     "items": {"type": "object", "properties": {
                         "id": {"type": "string", "description": "the id as returned by a tool"},
                         "label": {"type": "string"}, "reason": {"type": "string"},
-                        "values": {"type": "object"}}, "required": ["id", "reason"]},
+                        "values": {"type": "object", "description": "result column name: value, from the same result row as the id. No rank or position"}}, "required": ["id", "reason"]},
                 },
                 "field_mapping": _FIELD_MAPPING,
                 "notes": {"type": "string", "description": "optional caveats, e.g. no valid answer exists and why"},
+                "standalone_question": {"type": "string", "description": "only for a follow-up: the new question in full, so it makes sense without the chat"},
             },
             "required": ["headline", "kind"],
         },

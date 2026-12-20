@@ -25,7 +25,7 @@ async def submit(client, origin="web"):
 
 
 async def test_pause_answer_continue_and_remember(fresh_schema):
-    model, tools = FakeModel([SUM, ASK, SUM, answer_reply("10 minutes.")]), music_tools()
+    model, tools = FakeModel([SUM, ASK, SUM, answer_reply("3 minutes.")]), music_tools()
     async with running_app(model, schema=fresh_schema, tools=tools) as (client, app):
         run_id = await submit(client)
         run = await wait_for_status(client, run_id, TERMINAL | {"needs_clarification"})

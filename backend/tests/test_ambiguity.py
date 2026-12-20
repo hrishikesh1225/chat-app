@@ -117,3 +117,15 @@ def test_which_units_need_a_known_source():
 def test_an_unlisted_field_is_asked_about_by_its_full_name():
     known, asked = GYM.clarification({"field": "effort", "question": "unit?"})
     assert known is None and asked["field"] == "sessions.effort" and "2400" in asked["question"]
+
+
+def test_a_column_written_with_its_table_is_read_as_the_plain_column():
+    """`listeners.id` in the mapping is `id`, and writing a flagged field that way doesn't dodge its flag."""
+    context = DatasetContext("music", [], [{"field": "tracks.length", "kind": "unit", "table": "tracks", "columns": ["length"]}], {})
+    written = {"tracks_table": "tracks", "track_id": "tracks.id", "artist": "artist_id", "duration": "tracks.length",
+               "duration_unit": "ms", "listeners_table": "public.listeners", "listener_id_column": "listeners.id",
+               "listener_handle_column": "other.handle"}
+    mapping, _, problems = trusted_mapping(written, context)
+    assert (mapping["track_id"], mapping["duration"], mapping["listener_id_column"]) == ("id", "length", "id")
+    assert mapping["listener_handle_column"] == "other.handle"  # another table's column is not ours to rewrite
+    assert problems == ["the unit of tracks.length was never confirmed by the user"]

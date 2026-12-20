@@ -51,7 +51,7 @@ async function api(path, options = {}) {
   const body = await response.json();
   if (!response.ok) {
     const detail = Array.isArray(body.detail) ? body.detail.map((d) => d.msg).join("; ") : "";
-    throw Object.assign(new Error(body.message || detail || `The request failed (${response.status}).`), { status: response.status });
+    throw Object.assign(new Error(body.message || detail || `The request failed (${response.status}).`), { status: response.status, code: body.error });
   }
   return body;
 }
@@ -80,11 +80,23 @@ async function startRun(path, body, pending = { key: newKey(), path, body }) {
     if (refused) localStorage.removeItem("pending");
     notice(refused ? error.message
       : "The backend can't be reached. Reload the page when it is back, and this same request will be sent again.");
+    if (error.code === "chat_moved_on") await showLatest(pending.body.follows);
     return false;
   } finally {
     setBusy(false);
     refreshLists();
   }
+}
+
+// Another tab has asked the next question: load the chat again, up to the newest one.
+async function showLatest(id) {
+  try {
+    const { chat_id } = await api(`/runs/${id}`);
+    const { runs } = await api(`/runs?chat_id=${chat_id}&limit=1`);
+    closeStreams();
+    state.turns = [];
+    await openRun(runs[0].id);
+  } catch { /* the message above already says what happened */ }
 }
 
 function setBusy(busy) {

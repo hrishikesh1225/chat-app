@@ -10,6 +10,7 @@ Body: `{ "question": str, "dataset": str, "rule": obj|null, "origin": "web"|"cli
 - **200** `{run}`: same key and same body seen before; returns the original run (its result too, once finished)
 - **422**: same key with a different body (`{"error":"idempotency_key_reused"}`), or validation failure
 - **422**: `{"error":"unknown_dataset"}` when the dataset isn't attached
+- **409** for a follow-up (`follows: run id`): `chat_moved_on` if that run already has one (D72), `not_finished`, or `chat_full`
 - **400**: missing, empty or over-200-character `Idempotency-Key` (`{"error":"missing_idempotency_key"}`)
 
 ### `POST /api/questions/{id}/runs`

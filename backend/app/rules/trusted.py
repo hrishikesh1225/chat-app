@@ -16,10 +16,26 @@ from app.datasets.ambiguity import duration_unit
 from app.datasets.context import DatasetContext
 
 
+_COLUMNS = {"tracks_table": ("track_id", "artist", "duration"),
+            "plays_table": ("plays_track", "played_at", "listener_column"),
+            "listeners_table": ("listener_id_column", "listener_handle_column")}
+
+
+def _plain_names(mapping: dict[str, Any]) -> dict[str, Any]:
+    """`listeners.id` as a column of `listeners` means `id`. The model sometimes writes it that way."""
+    m = dict(mapping)
+    for table, columns in _COLUMNS.items():
+        for c in columns:
+            prefix, dot, name = str(m.get(c) or "").rpartition(".")
+            if dot and m.get(table) and prefix in (m[table], m[table].rsplit(".", 1)[-1]):
+                m[c] = name
+    return m
+
+
 def trusted_mapping(mapping: dict[str, Any] | None, context: DatasetContext
                     ) -> tuple[dict[str, Any], dict[str, str], list[str]]:
     """(mapping to check with, where each trusted value came from, problems)"""
-    m = dict(mapping or {})
+    m = _plain_names(mapping or {})
     sources: dict[str, str] = {}
     problems: list[str] = []
 

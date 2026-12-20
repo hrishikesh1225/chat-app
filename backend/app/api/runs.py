@@ -25,7 +25,7 @@ from app.agent.tools import ToolCallError, ToolsUnavailable
 from app.datasets.context import sync_datasets
 from app.rules.spec import check_rule_spec
 from app.runs.chat import MAX_QUESTIONS, questions_so_far
-from app.runs.service import IdempotencyKeyReused, InvalidIdempotencyKey, create_run
+from app.runs.service import ChatMovedOn, IdempotencyKeyReused, InvalidIdempotencyKey, create_run
 
 router = APIRouter(prefix="/api")
 
@@ -89,6 +89,9 @@ async def _create(request: Request, key: str | None, client_body: dict[str, Any]
         return _error(400, "missing_idempotency_key", str(e))
     except IdempotencyKeyReused as e:
         return _error(422, "idempotency_key_reused", str(e))
+    except ChatMovedOn:
+        return _error(409, "chat_moved_on", "This chat already has a newer question, perhaps from another tab. It is shown "
+                                            "now. Yours wasn't asked: read the new answer, then ask again if you still want to.")
     # The connection block above has ended, so the new row is committed. Now start it.
     if result.created:
         ctx.executor.start(result.run["id"])

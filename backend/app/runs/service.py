@@ -18,6 +18,11 @@ it. Exactly one row, however close together the copies arrive.
 "Same request" is judged by a hash of exactly what the client sent, so a retry is
 recognised even if, say, a saved question's text was edited in between.
 
+A follow-up has one more rule: a run can be followed once, or the chat would split into two that
+can't see each other. The followed run's row is locked first, so of two follow-ups arriving
+together the second waits, then finds the first. The key is checked before this rule, so a retry
+of the first still gets its own run back.
+
 This module only touches the database. Starting the run (the executor) is the caller's
 job, after this transaction has committed, so the executor is sure to see the new row.
 """
@@ -47,6 +52,10 @@ class IdempotencyKeyReused(Exception):
         self.run_id = run_id
 
 
+class ChatMovedOn(Exception):
+    """The run to follow already has a follow-up. The route answers 409 {"error": "chat_moved_on"}."""
+
+
 @dataclass
 class CreateResult:
     run: dict[str, Any]
@@ -73,6 +82,13 @@ async def create_run(conn: AsyncConnection, *, idempotency_key: str | None, requ
     fingerprint = request_hash(request)
 
     async with conn.transaction():
+        if follows:
+            await conn.execute("SELECT 1 FROM runs WHERE id = %s FOR UPDATE", (follows,))
+            taken = await (await conn.execute(
+                "SELECT 1 FROM runs WHERE follows = %s AND NOT EXISTS (SELECT 1 FROM runs WHERE idempotency_key = %s)",
+                (follows, idempotency_key))).fetchone()
+            if taken:
+                raise ChatMovedOn
         cur = await conn.execute(
             """
             INSERT INTO runs (idempotency_key, request_hash, origin, saved_question_id, question, dataset, rule, effort,

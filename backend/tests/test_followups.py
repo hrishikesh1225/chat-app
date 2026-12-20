@@ -1,5 +1,6 @@
 """Follow-up questions: the chat is remembered, but earlier answers are never evidence."""
 
+import asyncio
 import os
 import uuid
 
@@ -106,3 +107,34 @@ async def test_a_follow_up_can_carry_its_full_question(fresh_schema):
             kept.append(run["answer"].get("standalone_question"))
             before = run["id"]
         assert kept == [None, "How many jazz tracks since 1999?", None, None]
+
+
+async def test_a_chat_never_splits(fresh_schema):
+    """Two tabs follow the same question at once: one question gets in, however close they are."""
+    model = FakeModel(default=answer_reply())
+    async with running_app(model, schema=fresh_schema, tools=music_tools()) as (client, _):
+        before = (await ask(client, "One?")).json()["id"]
+        await wait_for_status(client, before)
+        for n in range(5):
+            sent = await asyncio.gather(*(ask(client, f"Tab {i}?", key=f"{n}-{i}", follows=before) for i in range(6)))
+            codes = [r.status_code for r in sent]
+            assert sorted(codes) == [202] + [409] * 5, codes
+            assert {r.json()["error"] for r in sent if r.status_code == 409} == {"chat_moved_on"}
+            winner = codes.index(202)
+            run = sent[winner].json()["id"]
+            await wait_for_status(client, run)
+            retry = await ask(client, f"Tab {winner}?", key=f"{n}-{winner}", follows=before)
+            assert retry.status_code == 200 and retry.json()["id"] == run  # a retry is not a second follow-up
+            before = run
+        runs = (await client.get("/api/runs")).json()["runs"]
+        assert len(runs) == 6 and len({r["chat_id"] for r in runs}) == 1
+
+
+async def test_copies_of_one_follow_up_are_one_run(fresh_schema):
+    async with running_app(FakeModel(default=answer_reply()), schema=fresh_schema, tools=music_tools()) as (client, _):
+        first = (await ask(client, "One?")).json()["id"]
+        await wait_for_status(client, first)
+        sent = await asyncio.gather(*(ask(client, "Two?", key="same", follows=first) for _ in range(8)))
+        assert sorted(r.status_code for r in sent) == [200] * 7 + [202]
+        assert len({r.json()["id"] for r in sent}) == 1
+        await wait_for_status(client, sent[0].json()["id"])

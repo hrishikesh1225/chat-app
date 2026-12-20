@@ -8,7 +8,7 @@ The bundled dataset is a made-up listening history of 7,810 records. The demo us
 
 ## Start
 
-You need Docker with Compose v2, a Sarvam API key, and port 8000 free.
+You need Docker with Compose v2, a Sarvam API key, and port 8000 free (or [choose another](#if-something-goes-wrong)).
 
 From the folder this README is in:
 
@@ -79,9 +79,10 @@ docker compose run --rm backend pytest
 docker compose run --rm mcp pytest
 docker compose run --rm page-tests
 docker compose exec -T db /admin/test-scripts.sh
+bash scripts/test-own-dataset.sh
 ```
 
-These cover the backend, the dataset tools, the page's logic, and the attach and batch commands. The last one needs the app running. It uses throwaway datasets and removes them.
+These cover the backend, the dataset tools, the page's logic, the attach and batch commands, and a dataset with unfamiliar names taken from attaching to the rule check. The last two need the app running. They use throwaway datasets and remove them. The first command shows five tests as skipped: the last one runs those.
 
 The tests the brief asks for, in `backend/tests/`:
 
@@ -101,6 +102,7 @@ Set these in `.env`, then run the start command again.
 | `MAX_STEPS` | 16 | Model calls allowed in one run |
 | `QUERY_TIMEOUT_SECONDS` | 5 | When a query on a dataset is cancelled. Raise it, to 30 for example, for tables with tens of millions of rows |
 | `DB_POOL_SIZE` | 8 | Connections per dataset, shared by all runs |
+| `APP_PORT` | 8000 | The port the app opens on |
 | `MODEL_ID` | `deepseekv4.1-flash-1214` | The DeepSeek V4.1 Flash version |
 | `DEMO_MODE` | `off` | Scripted replies instead of a model, to try the app without a key |
 | `REASONING_EFFORT` | `low` | How hard the model thinks when a question doesn't say: `low`, `high`, `max` or `none`. `none` can't finish the playlist |
@@ -108,6 +110,7 @@ Set these in `.env`, then run the start command again.
 ## If something goes wrong
 
 - **The page says no API key is set:** add it to `.env` and run the start command again.
+- **"Port is already allocated":** something else uses port 8000. Put `APP_PORT=8080` in `.env`, run the start command again, and open http://localhost:8080.
 - **A part isn't running:** `docker compose ps`, then `docker compose logs backend`.
 - **Start over:** `docker compose down -v` deletes all history and attached datasets.
 

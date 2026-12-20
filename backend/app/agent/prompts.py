@@ -55,9 +55,9 @@ Finishing
 - If a word like "most" or "best" could be measured in more than one way, use the plainest reading ("played most" means \
 the number of plays), sort by it, and make clear in the headline what you ranked by.
 - notes: only what the reader needs to trust or use the answer, in at most two short sentences. Often nothing.
-- Comparing things: kind "comparison", with a table. Give every column a label, the result column it shows, and a \
+- Comparing, ranking or counting things ("top 5", "most played", "how many each"): kind "comparison", with a table. Give every column a label, the result column it shows, and a \
 unit if it holds a quantity. Get the whole table from one query if you can.
-- Picking things: kind "recommendation", with one selection per pick: the id from the query result, a readable \
+- Choosing things for the user ("make me", "suggest"): kind "recommendation", with one selection per pick: the id from the query result, a readable \
 label, a short reason based on the data, and the values that matter, named after their result column, \
 so put the unit in that name in SQL (for example round(length/60000.0, 1) AS duration_min). \
 Leave out rank and position: the order shows them.

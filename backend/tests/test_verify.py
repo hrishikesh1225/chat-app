@@ -122,6 +122,11 @@ async def test_a_matching_listener_value_adds_no_violation():
     assert result["passed"], result["violations"]
 
 
+async def test_naming_the_listener_by_the_rules_handle_is_not_a_violation():
+    assert (await verify(fake(), mapping=dict(MAPPING, listener_value="asha_commutes")))["passed"]
+    assert not (await verify(fake(), mapping=dict(MAPPING, listener_value="night_owl_47")))["passed"]
+
+
 async def test_no_listener_with_that_handle_fails_without_checking_tracks():
     tools = fake(listeners=[])
     result = await verify(tools)

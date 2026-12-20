@@ -15,7 +15,7 @@ Two queries go through the read-only run_query tool:
 
   1. Who is the listener?  SELECT <id column>, now() FROM <listeners> WHERE <handle> = '<rule's handle>'
      Exactly one row, or the check fails. The model's listener_value is never used to
-     read data; if it differs from this id, that's a violation. now() is the database's
+     read data; if it is neither this id nor the rule's handle, that's a violation. now() is the database's
      clock, used as `now` for the 30-day window.
   2. The picked tracks, each with its latest play by that listener:
         WITH latest AS (SELECT track, max(played_at) FROM plays WHERE listener = <id> GROUP BY track)
@@ -111,7 +111,7 @@ async def verify_playlist(*, rule: dict[str, Any], field_mapping: dict[str, Any]
 
     violations: list[str] = []
     claimed = m.get("listener_value")
-    if handle and claimed is not None and str(claimed) != str(listener_id):
+    if handle and claimed is not None and str(claimed) not in (str(listener_id), handle):
         violations.append(f"the answer was built for listener {claimed}, "
                           f"but the rule's listener {handle} is {listener_id}")
 

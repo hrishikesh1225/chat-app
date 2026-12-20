@@ -45,7 +45,7 @@ services:
   backend:
     build: ./backend
     ports:
-      - "127.0.0.1:8000:8000"                  # this machine only: the app has no login
+      - "127.0.0.1:${APP_PORT:-8000}:8000"     # this machine only: the app has no login
     healthcheck:                                # `up --wait` returns once the client can be opened
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/questions', timeout=3)"]
       interval: 2s
@@ -67,7 +67,8 @@ services:
       APP_DSN: postgresql://app_user:${APP_DB_PASSWORD:-app}@db:5432/app
       READER_DSN_TEMPLATE: postgresql://reader:${READER_PASSWORD:-reader}@db:5432/{db}
       MCP_URL: http://mcp:8001/mcp
-      API_URL: http://localhost:8000
+      API_URL: http://localhost:8000           # inside the container, whatever APP_PORT is
+      WEB_URL: http://localhost:${APP_PORT:-8000}
     depends_on:
       db:
         condition: service_healthy
